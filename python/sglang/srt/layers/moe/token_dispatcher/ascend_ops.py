@@ -178,6 +178,11 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        self._mc2_mask = None
+        if envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get() == 128:
+            device = torch.device("npu", torch.npu.current_device())
+            # Any prefix mask is a slice of 128 true bits followed by 128 false bits.
+            self._mc2_mask = torch.arange(256, device=device) < 128
         # Resolved once per layer: the symmetric EP buffer identity is the
         # process group and the model geometry is fixed at load time.
         self._mega_moe_symm_buffer: Any = None
@@ -459,12 +464,15 @@ class AscendOpsDispatcher(BaseDispatcher):
         padded_ids[:num_tokens] = topk_ids
         padded_weights[:num_tokens] = topk_weights
 
-        mask[:num_tokens] = True
+        if self._mc2_mask is not None and padded_bs == 128:
+            mask = self._mc2_mask.narrow(0, padded_bs - num_tokens, padded_bs)
+        else:
+            mask[:num_tokens] = True
+            mask[num_tokens:] = False
         if filled > num_tokens:
             padded_x[num_tokens:filled] = 0
             padded_ids[num_tokens:filled] = 0
             padded_weights[num_tokens:filled] = 0
-            mask[num_tokens:filled] = False
 
         self._pad_buffers[key] = (
             padded_x,

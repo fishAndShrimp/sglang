@@ -19,6 +19,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
     RoutedTokens,
     npu_moe_token_unpermute,
 )
+from sglang.srt.layers.dp_attention import ascend_allgather_row_sizes_for_batch
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     AscendOpsCombineInput,
@@ -32,6 +33,7 @@ from sglang.srt.layers.moe.utils import (
     DispatcherOutputDtype,
     MoeA2ABackend,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.srt.models.deepseek_common.moe_transport import MoeRowTransport
 from sglang.srt.runtime_context import get_flags, get_forward, get_parallel
@@ -251,6 +253,30 @@ class TestAscendOpsDispatcherContracts(CustomTestCase):
             )
 
         self.assertEqual(row_sizes, [2, 3])
+
+    def test_single_dp_prefill_uses_known_attention_tp_slices(self):
+        with get_parallel().override(
+            tp_size=8, moe_ep_size=8, attn_tp_size=8, attn_cp_size=1, attn_dp_size=1
+        ):
+            for mode, rows, sliced, expected in (
+                (ForwardMode.EXTEND, [8192], True, [1024] * 8),
+                (ForwardMode.EXTEND, [11], True, [2, 2, 2, 1, 1, 1, 1, 1]),
+                (ForwardMode.EXTEND, [8192], False, None),
+                (ForwardMode.EXTEND, [8192], None, None),
+                (ForwardMode.EXTEND, None, True, None),
+                (ForwardMode.EXTEND, [4096, 4096], True, None),
+                (ForwardMode.TARGET_VERIFY, [128], True, None),
+            ):
+                with self.subTest(mode=mode, rows=rows, sliced=sliced):
+                    batch = SimpleNamespace(
+                        forward_mode=mode, global_num_tokens_padded_cpu=rows
+                    )
+                    self.assertEqual(
+                        ascend_allgather_row_sizes_for_batch(
+                            batch, use_cp=False, use_tp_attn_a2a_scatter=sliced
+                        ),
+                        expected,
+                    )
 
     def test_allgather_uses_only_a_complete_tp_layout(self):
         """CP subgroups cannot supply the row counts for a larger TP group."""

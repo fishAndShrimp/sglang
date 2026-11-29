@@ -611,6 +611,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Host-side state the watermark engine seeds its next sample from.
     watermark_seed: Optional[Any] = None
 
+    # Per-forward GDN verify inputs shared across NPU layers during target graph capture.
+    npu_gdn_verify_inputs: Optional[dict] = None
+
     # === Per-forward overrides passed explicitly to init_new ===
     capture_hidden_mode: CaptureHiddenMode = None
     # CUDA-graph runners may capture only the transformer body and execute the
