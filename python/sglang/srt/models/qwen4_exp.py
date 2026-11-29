@@ -120,7 +120,22 @@ if _is_npu:
     from sgl_kernel_npu.operators.activation import (
         fused_sigmoid_mul as npu_fused_sigmoid_mul,
     )
+    from sgl_kernel_npu.operators.elementwise.ple_gate import can_use_ple_gate, ple_gate
+    from sgl_kernel_npu.operators.embedding.ple_window_ids import (
+        can_use_ple_window_ids,
+        ple_window_ids,
+    )
+    from sgl_kernel_npu.operators.hyper_conn.hc_prefill_combine_norm import (
+        can_use_hc_prefill_combine_norm,
+        hc_prefill_combine_norm,
+    )
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
+    from sgl_kernel_npu.operators.mamba.store_verify_windows import (
+        can_use_store_verify_windows,
+        store_verify_windows,
+    )
+
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
@@ -845,7 +860,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self, contexts: torch.Tensor, *, decode_sized: bool = False
     ) -> torch.Tensor:
         contexts = contexts.to(torch.long)
-        if self.enable_ple_fusion and decode_sized:
+        if (self.enable_ple_fusion and decode_sized) or (
+            _is_npu
+            and is_npu_arch22()
+            and self.enable_ple_fusion
+            and contexts.shape[0] <= 512
+        ):
             from sglang.kernels.ops.embeddings.qwen4_ngram import (
                 can_fuse_qwen4_ngram_hash,
                 fused_qwen4_ngram_hash,
@@ -936,6 +956,24 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
     def compute_ngram_ids(self, batch: _PLEBatch) -> torch.Tensor:
         assert batch.ngram_context is not None
+        if (
+            _is_npu
+            and is_npu_arch22()
+            and self.enable_ple_fusion
+            # Extend batches carry padded token histories; decode uses compact windows.
+            and batch.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and (self.ngram_size, self.heads_per_ngram) == (3, 8)
+        ):
+            args = (
+                batch.ngram_context,
+                batch.req_indices,
+                batch.token_offsets,
+                self.layer_multipliers,
+                self.ngram_heads_vocab_sizes,
+                self.ngram_heads_offsets,
+            )
+            if can_use_ple_window_ids(*args):
+                return ple_window_ids(*args, self.eos_token_id)
         pool = get_req_to_token_pool()
         cached = pool.ple_window_cache
         if cached is not None and cached[0] is batch:
@@ -1062,6 +1100,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         table_path = getattr(host_table, "_sglang_ple_file_path", None)
         self._stages_on_host = (
             table_path is not None
+            and not _is_npu
             and torch.cuda.is_available()
             and device_faults_pageable_pages(torch.cuda.current_device())
         )
@@ -1077,6 +1116,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             setattr(cpu_weight, name, value)
         cpu_weight.weight_loader = self.weight_loader
         self.register_parameter("weight", cpu_weight)
+        self._npu_uva_table = None
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.ple import create_ple_uva_table
+
+            self._npu_uva_table = create_ple_uva_table(self.weight, backend=backend)
         # The scale is tiny; keep it with the model instead of offloading it
         # with the table.
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
@@ -1126,7 +1170,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                     flat_ids, vocab_start=vocab_start, vocab_end=vocab_end
                 )
             _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                table.data_ptr(),
+                (
+                    self._npu_uva_table.get_device_pointer(input_ids.device)
+                    if self._npu_uva_table is not None
+                    else table.data_ptr()
+                ),
                 ids,
                 output,
                 embedding_dim=self.embedding_dim,
@@ -1384,48 +1432,68 @@ class Qwen4ExpPLELayer(nn.Module):
                 short_conv.view_layer_id
             )
             if intermediate_cache is not None:
-                if self.short_conv_state_len:
-                    intermediate_state = (
-                        conv_input.unfold(2, self.short_conv_state_len, 1)[
-                            :, :, 1 : batch.row_width + 1
-                        ]
-                        .permute(0, 2, 1, 3)
-                        .contiguous()
-                    )
-                else:
-                    intermediate_state = x.new_empty(
-                        (
-                            batch.lengths.shape[0],
-                            batch.row_width,
-                            self.conv_channels,
-                            0,
-                        )
-                    )
-                valid_steps = batch.valid_tokens.reshape(
-                    batch.lengths.shape[0], batch.row_width, 1, 1
-                )
-                intermediate_state = torch.where(
-                    valid_steps,
-                    intermediate_state,
-                    torch.zeros_like(intermediate_state),
-                )
-                intermediate_state = intermediate_state.to(
-                    dtype=intermediate_cache.dtype
-                )
                 dst_indices_raw = select_verify_intermediate_state_indices(
                     None,
                     forward_batch.req_pool_indices,
                     batch.lengths.ne(0),
                     get_req_to_token_pool().size,
                 )
-                if dst_indices_raw is None:
-                    intermediate_cache[
-                        : batch.lengths.shape[0], : batch.row_width
-                    ].copy_(intermediate_state)
+                if (
+                    _is_npu
+                    and is_npu_arch22()
+                    and self.ple_embedding.enable_ple_fusion
+                    and can_use_store_verify_windows(
+                        conv_input,
+                        batch.valid_tokens,
+                        intermediate_cache,
+                        batch.row_width,
+                        dst_indices_raw,
+                    )
+                ):
+                    store_verify_windows(
+                        conv_input,
+                        batch.valid_tokens,
+                        intermediate_cache,
+                        batch.row_width,
+                        dst_indices_raw,
+                    )
                 else:
-                    intermediate_cache[
-                        dst_indices_raw.to(dtype=torch.long), : batch.row_width
-                    ] = intermediate_state
+                    if self.short_conv_state_len:
+                        intermediate_state = (
+                            conv_input.unfold(2, self.short_conv_state_len, 1)[
+                                :, :, 1 : batch.row_width + 1
+                            ]
+                            .permute(0, 2, 1, 3)
+                            .contiguous()
+                        )
+                    else:
+                        intermediate_state = x.new_empty(
+                            (
+                                batch.lengths.shape[0],
+                                batch.row_width,
+                                self.conv_channels,
+                                0,
+                            )
+                        )
+                    valid_steps = batch.valid_tokens.reshape(
+                        batch.lengths.shape[0], batch.row_width, 1, 1
+                    )
+                    intermediate_state = torch.where(
+                        valid_steps,
+                        intermediate_state,
+                        torch.zeros_like(intermediate_state),
+                    )
+                    intermediate_state = intermediate_state.to(
+                        dtype=intermediate_cache.dtype
+                    )
+                    if dst_indices_raw is None:
+                        intermediate_cache[
+                            : batch.lengths.shape[0], : batch.row_width
+                        ].copy_(intermediate_state)
+                    else:
+                        intermediate_cache[
+                            dst_indices_raw.to(dtype=torch.long), : batch.row_width
+                        ] = intermediate_state
         else:
             state_cols = torch.arange(
                 self.short_conv_state_len, device=x.device, dtype=torch.long
@@ -1540,26 +1608,8 @@ class Qwen4ExpPLELayer(nn.Module):
         self._prefetch_state = None
         return embeddings
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        forward_batch: ForwardBatch,
-        batch: _PLEBatch,
-    ) -> torch.Tensor:
-        sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
-        hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
-        hidden_states = hidden_states[:hidden_rows]
-        if self._prefetch_state is not None:
-            embeddings = self._consume_prefetched_embeddings(forward_batch)
-        else:
-            embeddings = self.ple_embedding(batch, forward_batch)
-        if sp_active:
-            embeddings = _pad_token_rows(embeddings, batch.physical_tokens)
-            embeddings = layernorm_sp.shard_token_rows(
-                embeddings, group=get_parallel().tp_group
-            )
-        key, _ = self.key_proj(embeddings)
-        value, _ = self.value_proj(embeddings)
+    def _gate_values(self, key, value, hidden_states, batch):
+        """Return the gated PLE values and their normalized convolution input."""
         token_count = hidden_states.shape[0]
         hidden_size = self.hidden_size
         hc_count = self.hc_count
@@ -1568,6 +1618,29 @@ class Qwen4ExpPLELayer(nn.Module):
                 "PLE hidden size does not match its hyper-connection layout: "
                 f"expected {hc_count * hidden_size}, got {hidden_states.shape[-1]}"
             )
+        if (
+            _is_npu
+            and is_npu_arch22()
+            and self.ple_embedding.enable_ple_fusion
+            # The fused gate was tuned for decode and verify batches of at most 512 rows.
+            and token_count <= 512
+            # All three model norms must use the same epsilon and stream width.
+            and all(
+                norm.group_size == hidden_size and norm.eps == self.norm_key.eps
+                for norm in (self.norm_key, self.norm_query, self.norm_conv)
+            )
+            and (hc_count, hidden_size) == (4, 2560)
+        ):
+            args = (
+                key,
+                value,
+                hidden_states,
+                self.norm_key.weight,
+                self.norm_query.weight,
+                self.norm_conv.weight,
+            )
+            if can_use_ple_gate(*args):
+                return ple_gate(*args, self.norm_key.eps)
         key = key.reshape(token_count, hc_count, hidden_size)
         query = hidden_states.reshape(token_count, hc_count, hidden_size)
         key_normed = self._apply_ple_norm(self.norm_key, key)
@@ -1602,8 +1675,31 @@ class Qwen4ExpPLELayer(nn.Module):
                 gate = torch.sigmoid(gate)
                 gated_value = gate * value.unsqueeze(-2)
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
-        gated_value = gated_value.flatten(-2)
-        gated_value_normed = gated_value_normed.flatten(-2)
+        return gated_value.flatten(-2), gated_value_normed.flatten(-2)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        batch: _PLEBatch,
+    ) -> torch.Tensor:
+        sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
+        hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
+        hidden_states = hidden_states[:hidden_rows]
+        if self._prefetch_state is not None:
+            embeddings = self._consume_prefetched_embeddings(forward_batch)
+        else:
+            embeddings = self.ple_embedding(batch, forward_batch)
+        if sp_active:
+            embeddings = _pad_token_rows(embeddings, batch.physical_tokens)
+            embeddings = layernorm_sp.shard_token_rows(
+                embeddings, group=get_parallel().tp_group
+            )
+        key, _ = self.key_proj(embeddings)
+        value, _ = self.value_proj(embeddings)
+        gated_value, gated_value_normed = self._gate_values(
+            key, value, hidden_states, batch
+        )
         if (
             not _is_npu
             and self.ple_embedding.enable_ple_fusion
@@ -1792,6 +1888,13 @@ class Qwen4ExpLayerExtensionMixin:
         self._ple_forward_batch = None
         self._ple_batch = None
         self._hc_norms = None
+        self._prefill_norm_pair = None
+        self._prefill_norm_active = False
+        self._fuse_prefill_norm = False
+        if _is_npu:
+            self._fuse_prefill_norm = (
+                is_npu_arch22() and self.hc_count == 4 and self.hidden_size == 2560
+            )
 
         # The gated reads normalize the streams themselves, so these layers
         # have neither of the norms their base class builds.
@@ -1851,7 +1954,7 @@ class Qwen4ExpLayerExtensionMixin:
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
 
     @contextmanager
-    def hc_norms(self, normalized_input, next_norm):
+    def hc_norms(self, normalized_input, next_norm, mode):
         norms = _HCNorms(normalized_input, next_norm)
         # A prepared norm can only follow its residual without row movement.
         self._hc_norms = (
@@ -1863,9 +1966,14 @@ class Qwen4ExpLayerExtensionMixin:
             and get_moe_a2a_backend().is_none()
             else None
         )
+        self._prefill_norm_active = (
+            self._fuse_prefill_norm and mode == ForwardMode.EXTEND
+        )
         try:
             yield norms
         finally:
+            self._prefill_norm_active = False
+            self._prefill_norm_pair = None
             self._hc_norms = None
 
     def _widen_streams(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1892,6 +2000,29 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
     def _attn_combine(self, hidden_states, residuals):
+        if (
+            self._prefill_norm_active
+            # The fused combine and norm was faster on long prefill batches.
+            and hidden_states.shape[0] >= 128
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            residual, normed, _ = residuals
+            weight = self.attn_hyper_connection.block_inject_weight.weight
+            logits = torch.mm(normed, weight.T, out_dtype=torch.float32)
+            norm = self.mlp_hyper_connection.hc_norm
+            if can_use_hc_prefill_combine_norm(
+                residual, hidden_states, logits, norm.weight, self.hc_count
+            ):
+                combined, normalized = hc_prefill_combine_norm(
+                    residual,
+                    hidden_states,
+                    logits,
+                    norm.weight,
+                    norm.variance_epsilon,
+                    self.hc_count,
+                )
+                self._prefill_norm_pair = (combined, normalized)
+                return combined
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.ffn_input = (
@@ -1905,6 +2036,12 @@ class Qwen4ExpLayerExtensionMixin:
         normalized_input = (
             self._hc_norms.ffn_input if self._hc_norms is not None else None
         )
+        if self._prefill_norm_pair is not None:
+            combined, prepared = self._prefill_norm_pair
+            self._prefill_norm_pair = None
+            # A parallel boundary may have gathered or scattered these rows.
+            if combined is residual:
+                normalized_input = prepared
         return self.mlp_hyper_connection.mix(
             residual, normalized_input=normalized_input
         )
@@ -2413,7 +2550,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 next_norm = self.hyper_connection_mixer.hc_norm
             with (
                 get_global_expert_distribution_recorder().with_current_layer(i),
-                layer.hc_norms(normalized_input, next_norm) as norms,
+                layer.hc_norms(
+                    normalized_input, next_norm, forward_batch.forward_mode
+                ) as norms,
             ):
                 hidden_states = layer(
                     positions=positions,
