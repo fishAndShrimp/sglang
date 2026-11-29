@@ -460,12 +460,18 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             graph,
             pool=self._pool,
             stream=self._capture_stream,
-            auto_dispatch_capture=True,
+            auto_dispatch_capture=not self._uses_qsa_block_attention(),
         ):
             out = forward_fn()
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
+
+    def _uses_qsa_block_attention(self) -> bool:
+        """QSA updates lengths on device even when hybrid GDN needs CPU lengths."""
+        backend = getattr(self._decode_runner, "attn_backend", None)
+        full_attention = getattr(backend, "full_attn_backend", backend)
+        return getattr(full_attention, "use_npu_block_attention", False)
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -481,7 +487,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         **kwargs,
     ) -> Any:
         runner = self._decode_runner
-        if runner is not None:
+        if runner is not None and not self._uses_qsa_block_attention():
             from sglang.srt.speculative import (
                 multi_layer_eagle_draft_extend_cuda_graph_runner as multi_layer,
             )

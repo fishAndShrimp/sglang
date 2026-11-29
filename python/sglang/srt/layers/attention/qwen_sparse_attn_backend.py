@@ -334,6 +334,7 @@ class QwenSparseAttnBackend(AttentionBackend):
     # Every seq_lens_cpu read here has a device fallback (one readback);
     # the graphed decode path never reads it, so opting out is safe.
     needs_cpu_seq_lens: bool = False
+    use_npu_block_attention = False
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
 
     def __init__(self, runner=None) -> None:
@@ -354,6 +355,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         if config is None:
             config = getattr(model_config, "hf_config", None)
         self.qsa_profile = parse_qsa_profile(config)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.attention.qsa_config import (
+                supports_qsa_block_attention,
+            )
+
+            self.use_npu_block_attention = (
+                self.qsa_profile is not None
+                and supports_qsa_block_attention(self.qsa_profile)
+            )
         req_pool = getattr(runner, "req_to_token_pool", None)
         self.compress_ratio = (
             self.qsa_profile.compress_ratio
@@ -410,12 +420,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
         if draft_tokens > self.compress_ratio:
-            # The pending-group ring keys state by position % ratio; a verify
-            # window wider than the ratio would collide within one forward.
+            # The shared verify path supports at most one compression group per request.
             raise NotImplementedError(
                 "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
-                f"compress ratio ({self.compress_ratio}): the pending "
-                f"index-key ring holds one group; got {draft_tokens}"
+                f"compress ratio ({self.compress_ratio}); got {draft_tokens}"
             )
 
     @staticmethod
@@ -849,6 +857,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lengths=sequence_lengths,
                 logical_positions=ring_logical_positions,
                 compress_ratio=self.compress_ratio,
+                ring_size=self.token_to_kv_pool.qsa_ring_size,
                 is_extend=group_member_rows is not None,
             )
             if write_locs.numel():
@@ -867,6 +876,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                         group_end_positions=group_positions.long(),
                         sequence_ids=group_sequence_ids.long(),
                         compress_ratio=self.compress_ratio,
+                        ring_size=self.token_to_kv_pool.qsa_ring_size,
                     )
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=sequence_lengths,
@@ -910,14 +920,9 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _prepare_npu_qsa(self, indexer_metadata, mode, spec_info, batch=None):
         """Attach the batch data shared by NPU block selection and attention."""
-        from sglang.srt.hardware_backend.npu.attention.qsa_config import (
-            supports_qsa_block_attention,
-        )
-
-        if not (
-            self.qsa_profile
-            and supports_qsa_block_attention(self.qsa_profile)
-            and indexer_metadata.token_to_batch_idx.numel()
+        if (
+            not self.use_npu_block_attention
+            or not indexer_metadata.token_to_batch_idx.numel()
         ):
             return indexer_metadata
         from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAMetadata
@@ -1154,6 +1159,18 @@ class QwenSparseAttnBackend(AttentionBackend):
             fa2_cu_seqlens_q=self._graph_cu_seqlens_q[: metadata_rows + 1],
             req_to_token=self.req_to_token,
         )
+        if _is_npu and self._can_replay_with_gpu_kernels(metadata, seq_lens):
+            # Each bucket shares the buffers. Point every warmup row at padding slot 0.
+            self._replay_cuda_graph_metadata_gpu(
+                metadata,
+                bs=bs,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                forward_mode=forward_mode,
+                spec_info=spec_info,
+                seq_lens_cpu=None,
+                num_padding=bs,
+            )
         self._cuda_graph_metadata[(forward_mode, bs)] = metadata
         self.forward_metadata = metadata
 
@@ -1221,8 +1238,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self.forward_metadata = metadata
 
     def _can_replay_with_gpu_kernels(self, metadata, seq_lens) -> bool:
-        # Guard NPU before the import, which precedes the is_cuda check below.
-        if _is_npu:
+        if _is_npu and metadata.indexer_metadata.npu_qsa is None:
             return False
         if self.req_to_token is None:
             return False
@@ -1230,7 +1246,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             supports_graph_metadata_kernels,
         )
 
-        return seq_lens.is_cuda and supports_graph_metadata_kernels(
+        return supports_graph_metadata_kernels(
             metadata.indexer_metadata.token_to_kv_pool, seq_lens.device
         )
 
@@ -1307,6 +1323,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             pool=pool,
             seq_offset=seq_offset,
         )
+        if _is_npu and indexer.npu_qsa is not None:
+            # GBSA and the indexer consume the lengths and page table just updated.
+            indexer.npu_qsa.refresh_graph(indexer)
 
     def _update_qsa_cuda_graph_metadata(
         self, metadata: QSAIndexerMetadata, req_pool_indices: torch.Tensor
@@ -1343,6 +1362,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lengths=metadata.sequence_lengths,
                 logical_positions=current_positions,
                 compress_ratio=ratio,
+                ring_size=pool.qsa_ring_size,
                 is_extend=False,
             )
         )
@@ -1352,6 +1372,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 group_end_positions=current_positions,
                 sequence_ids=metadata.token_to_batch_idx.long(),
                 compress_ratio=ratio,
+                ring_size=pool.qsa_ring_size,
             ).to(torch.int32)
         )
 
@@ -2389,6 +2410,11 @@ class QwenSparseMultiStepDraftBackend:
             QwenSparseAttnBackend(model_runner)
             for _ in range(speculative_num_steps - 1)
         ]
+        if _is_npu:
+            self.use_npu_block_attention = (
+                bool(self.attn_backends)
+                and self.attn_backends[0].use_npu_block_attention
+            )
 
     @staticmethod
     def _as_cpu_lengths(seq_lens_cpu, seq_lens: torch.Tensor) -> torch.Tensor:
@@ -2491,7 +2517,8 @@ class QwenSparseMultiStepDraftBackend:
 
         num_padding = getattr(forward_batch, "num_padding", None)
         num_padding = num_padding if num_padding is not None else 0
-        if forward_batch.seq_lens.is_cuda and self.attn_backends:
+        # NPU refreshes each step's GBSA schedule after its page table is ready.
+        if not _is_npu and forward_batch.seq_lens.is_cuda and self.attn_backends:
             from sglang.srt.layers.attention.qsa.graph_metadata import (
                 launch_draft_graph_metadata,
                 prepare_draft_graph_metadata,
@@ -2539,7 +2566,7 @@ class QwenSparseMultiStepDraftBackend:
                 backend._cuda_graph_metadata[
                     (ForwardMode.DECODE, forward_batch.batch_size)
                 ]
-                if forward_batch.seq_lens.is_cuda
+                if _is_npu or forward_batch.seq_lens.is_cuda
                 else None
             )
             if metadata is not None and backend._can_replay_with_gpu_kernels(
