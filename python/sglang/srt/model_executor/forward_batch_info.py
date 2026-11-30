@@ -609,6 +609,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # lower bound attention graph variants select on; None for several requests
     attention_kv_len_lower_bound: Optional[int] = None
 
+    # Per-forward GDN verify inputs shared across NPU layers during target graph capture.
+    npu_gdn_verify_inputs: Optional[dict] = None
+
     # === Per-forward overrides passed explicitly to init_new ===
     capture_hidden_mode: CaptureHiddenMode = None
     # CUDA-graph runners may capture only the transformer body and execute the
