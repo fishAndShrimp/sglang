@@ -120,7 +120,13 @@ if _is_npu:
     from sgl_kernel_npu.operators.activation import (
         fused_sigmoid_mul as npu_fused_sigmoid_mul,
     )
+    from sgl_kernel_npu.operators.embedding.ple_window_ids import (
+        can_use_ple_window_ids,
+        ple_window_ids,
+    )
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
+
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
@@ -841,7 +847,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self, contexts: torch.Tensor, *, decode_sized: bool = False
     ) -> torch.Tensor:
         contexts = contexts.to(torch.long)
-        if self.enable_ple_fusion and decode_sized:
+        if (self.enable_ple_fusion and decode_sized) or (
+            _is_npu
+            and is_npu_arch22()
+            and self.enable_ple_fusion
+            and contexts.shape[0] <= 512
+        ):
             from sglang.kernels.ops.embeddings.qwen4_ngram import (
                 can_fuse_qwen4_ngram_hash,
                 fused_qwen4_ngram_hash,
@@ -932,6 +943,24 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
     def compute_ngram_ids(self, batch: _PLEBatch) -> torch.Tensor:
         assert batch.ngram_context is not None
+        if (
+            _is_npu
+            and is_npu_arch22()
+            and self.enable_ple_fusion
+            # Extend batches carry padded token histories; decode uses compact windows.
+            and batch.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and (self.ngram_size, self.heads_per_ngram) == (3, 8)
+        ):
+            args = (
+                batch.ngram_context,
+                batch.req_indices,
+                batch.token_offsets,
+                self.layer_multipliers,
+                self.ngram_heads_vocab_sizes,
+                self.ngram_heads_offsets,
+            )
+            if can_use_ple_window_ids(*args):
+                return ple_window_ids(*args, self.eos_token_id)
         pool = get_req_to_token_pool()
         cached = pool.ple_window_cache
         if cached is not None and cached[0] is batch:
