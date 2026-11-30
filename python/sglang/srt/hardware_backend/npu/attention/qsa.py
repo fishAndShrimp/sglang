@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.qsa.metadata import compressed_decode_view
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QSAMTPSharedSparseIndices,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -272,6 +273,7 @@ class NPUQSAMetadata:
         )
         self.indexer = None
         self.short_blocks = None
+        self.indexer_shard = None
         self.paged = None
         self.prefill = []
         lengths = indexer_metadata.sequence_lengths
@@ -335,52 +337,35 @@ class NPUQSAMetadata:
                     self.index_heads,
                 )
             return
-        self._prepare_prefill(indexer_metadata, batch.extend_seq_lens_cpu, pages, heads)
+        sizes = batch.extend_seq_lens_cpu
+        parallel = get_parallel()
+        if (
+            # Only the target prefill has the same full query rows on each attention TP rank.
+            mode == ForwardMode.EXTEND
+            and not backend.runner.is_draft_worker
+            and batch.attn_cp_metadata is None
+            and not parallel.dcp_enabled
+            and 1 < tp <= self.visible.numel()
+            # At short lengths the indexer gather costs more than duplicated scoring.
+            and self.visible.numel() >= 1024
+            # With 512 or fewer complete blocks the full selection is already known.
+            and any(
+                length >= 513 * 4 and size
+                for size, length in zip(
+                    sizes, indexer_metadata.prefill_sequence_lengths_cpu
+                )
+            )
+        ):
+            width = (self.visible.numel() + tp - 1) // tp
+            start = parallel.attn_tp_rank * width
+            self.indexer_shard = slice(start, start + width)
+        self._prepare_prefill(indexer_metadata, sizes, pages, heads)
 
     def _prepare_prefill(self, indexer_metadata, sizes, pages, heads):
         """Choose which queries need top-k and which requests use FIA or GBSA."""
         ends = list(accumulate(sizes, initial=0))
         lengths = indexer_metadata.prefill_sequence_lengths_cpu
-        scoring_rows, requests, scoring_sizes = [], [], []
-        for i, (size, length) in enumerate(zip(sizes, lengths)):
-            # Once 513 complete blocks are visible the indexer must rank them.
-            count = min(size, max(0, length - (513 * 4 - 1)))
-            if count:
-                requests.append(i)
-                scoring_sizes.append(count)
-                scoring_rows.append(range(ends[i + 1] - count, ends[i + 1]))
-        total = sum(scoring_sizes)
-        if total < ends[-1]:
-            ranks = torch.arange(512, device=pages.device, dtype=torch.int32)
-            self.short_blocks = torch.where(
-                ranks < (self.visible // 4)[:, None], ranks, -1
-            )
-        if total:
-            rows = None
-            visible = self.visible
-            if total < ends[-1]:
-                rows = torch.cat(
-                    [
-                        torch.arange(span.start, span.stop, device=pages.device)
-                        for span in scoring_rows
-                    ]
-                )
-                visible = visible.index_select(0, rows)
-            req = torch.tensor(requests, device=pages.device)
-            cu_q = torch.tensor(
-                list(accumulate(scoring_sizes, initial=0)),
-                device=pages.device,
-                dtype=torch.int32,
-            )
-            self.indexer = LightningIndexerMetadata(
-                pages.index_select(0, req),
-                indexer_metadata.sequence_lengths.index_select(0, req),
-                visible,
-                cu_q,
-                self.index_heads,
-                query_rows=rows,
-                short_blocks=self.short_blocks,
-            )
+        self._prepare_indexer(sizes, lengths, ends, pages)
 
         live = (i for i, size in enumerate(sizes) if size)
         for long_prefix, group in groupby(
@@ -415,6 +400,53 @@ class NPUQSAMetadata:
                         )
                     )
 
+    def _prepare_indexer(self, sizes, lengths, ends, pages):
+        """Split prefill queries across attention TP, preserving each row's causal endpoint."""
+        shard = self.indexer_shard or slice(0, ends[-1])
+        visible = self.visible[shard]
+        ranges, requests, scoring_sizes, key_lengths = [], [], [], []
+        for i, (size, length) in enumerate(zip(sizes, lengths)):
+            start = max(ends[i], shard.start)
+            stop = min(ends[i + 1], shard.stop)
+            # End the local key history at its final query, even if the
+            # request continues on the next rank. LI aligns queries to that end.
+            local_length = length - (ends[i + 1] - stop)
+            count = min(stop - start, max(0, local_length - (513 * 4 - 1)))
+            if count > 0:
+                requests.append(i)
+                scoring_sizes.append(count)
+                key_lengths.append(local_length)
+                ranges.append(range(stop - count - shard.start, stop - shard.start))
+
+        total = sum(scoring_sizes)
+        if total < visible.numel() or not total:
+            ranks = torch.arange(512, device=pages.device, dtype=torch.int32)
+            self.short_blocks = torch.where(ranks < (visible // 4)[:, None], ranks, -1)
+        if total:
+            rows = None
+            if total < visible.numel():
+                rows = torch.cat(
+                    [
+                        torch.arange(span.start, span.stop, device=pages.device)
+                        for span in ranges
+                    ]
+                )
+                visible = visible.index_select(0, rows)
+            req = torch.tensor(requests, device=pages.device)
+            self.indexer = LightningIndexerMetadata(
+                pages.index_select(0, req),
+                torch.tensor(key_lengths, device=pages.device, dtype=torch.int32),
+                visible,
+                torch.tensor(
+                    list(accumulate(scoring_sizes, initial=0)),
+                    device=pages.device,
+                    dtype=torch.int32,
+                ),
+                self.index_heads,
+                query_rows=rows,
+                short_blocks=self.short_blocks,
+            )
+
     def refresh_graph(self, indexer_metadata):
         """Refresh GBSA lengths and any indexer inputs for the next graph replay."""
         lengths = indexer_metadata.sequence_lengths
@@ -440,12 +472,27 @@ class NPUQSAMetadata:
 
     def select(self, q, pool, layer_id):
         """Keep all blocks when they fit, or let the indexer choose up to 512."""
-        if self.indexer is None:
-            return self.short_blocks
-        cache = pool.get_qsa_compressed_k_buffer(layer_id).view(
-            -1, pool.qsa_compressed_page_size, 1, 128
-        )
-        return self.indexer.select(q, cache)
+        shard = self.indexer_shard
+        blocks = self.short_blocks
+        if self.indexer is not None:
+            cache = pool.get_qsa_compressed_k_buffer(layer_id).view(
+                -1, pool.qsa_compressed_page_size, 1, 128
+            )
+            blocks = self.indexer.select(q if shard is None else q[shard], cache)
+        if shard is None:
+            return blocks
+
+        # Only the compact block IDs cross ranks. The attention layer keeps
+        # its original query rows and local KV head.
+        width = shard.stop - shard.start
+        if blocks.size(0) < width:
+            blocks = torch.nn.functional.pad(
+                blocks, (0, 0, 0, width - blocks.size(0)), value=-1
+            )
+        group = get_parallel().attn_tp_group
+        gathered = blocks.new_empty((group.world_size * width, blocks.size(1)))
+        group.all_gather_into_tensor(gathered, blocks.contiguous())
+        return gathered[: self.visible.numel()]
 
     def attend(self, q, k, v, blocks, scale):
         """Run each group's attention kernel and return results in query order."""
