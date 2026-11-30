@@ -120,6 +120,7 @@ if _is_npu:
     from sgl_kernel_npu.operators.activation import (
         fused_sigmoid_mul as npu_fused_sigmoid_mul,
     )
+    from sgl_kernel_npu.operators.elementwise.ple_gate import can_use_ple_gate, ple_gate
     from sgl_kernel_npu.operators.embedding.ple_window_ids import (
         can_use_ple_window_ids,
         ple_window_ids,
@@ -1589,26 +1590,8 @@ class Qwen4ExpPLELayer(nn.Module):
         self._prefetch_state = None
         return embeddings
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        forward_batch: ForwardBatch,
-        batch: _PLEBatch,
-    ) -> torch.Tensor:
-        sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
-        hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
-        hidden_states = hidden_states[:hidden_rows]
-        if self._prefetch_state is not None:
-            embeddings = self._consume_prefetched_embeddings(forward_batch)
-        else:
-            embeddings = self.ple_embedding(batch, forward_batch)
-        if sp_active:
-            embeddings = _pad_token_rows(embeddings, batch.physical_tokens)
-            embeddings = layernorm_sp.shard_token_rows(
-                embeddings, group=get_parallel().tp_group
-            )
-        key, _ = self.key_proj(embeddings)
-        value, _ = self.value_proj(embeddings)
+    def _gate_values(self, key, value, hidden_states, batch):
+        """Return the gated PLE values and their normalized convolution input."""
         token_count = hidden_states.shape[0]
         hidden_size = self.hidden_size
         hc_count = self.hc_count
@@ -1617,6 +1600,29 @@ class Qwen4ExpPLELayer(nn.Module):
                 "PLE hidden size does not match its hyper-connection layout: "
                 f"expected {hc_count * hidden_size}, got {hidden_states.shape[-1]}"
             )
+        if (
+            _is_npu
+            and is_npu_arch22()
+            and self.ple_embedding.enable_ple_fusion
+            # The fused gate was tuned for decode and verify batches of at most 512 rows.
+            and token_count <= 512
+            # All three model norms must use the same epsilon and stream width.
+            and all(
+                norm.group_size == hidden_size and norm.eps == self.norm_key.eps
+                for norm in (self.norm_key, self.norm_query, self.norm_conv)
+            )
+            and (hc_count, hidden_size) == (4, 2560)
+        ):
+            args = (
+                key,
+                value,
+                hidden_states,
+                self.norm_key.weight,
+                self.norm_query.weight,
+                self.norm_conv.weight,
+            )
+            if can_use_ple_gate(*args):
+                return ple_gate(*args, self.norm_key.eps)
         key = key.reshape(token_count, hc_count, hidden_size)
         query = hidden_states.reshape(token_count, hc_count, hidden_size)
         key_normed = self._apply_ple_norm(self.norm_key, key)
@@ -1651,8 +1657,31 @@ class Qwen4ExpPLELayer(nn.Module):
                 gate = torch.sigmoid(gate)
                 gated_value = gate * value.unsqueeze(-2)
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
-        gated_value = gated_value.flatten(-2)
-        gated_value_normed = gated_value_normed.flatten(-2)
+        return gated_value.flatten(-2), gated_value_normed.flatten(-2)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        batch: _PLEBatch,
+    ) -> torch.Tensor:
+        sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
+        hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
+        hidden_states = hidden_states[:hidden_rows]
+        if self._prefetch_state is not None:
+            embeddings = self._consume_prefetched_embeddings(forward_batch)
+        else:
+            embeddings = self.ple_embedding(batch, forward_batch)
+        if sp_active:
+            embeddings = _pad_token_rows(embeddings, batch.physical_tokens)
+            embeddings = layernorm_sp.shard_token_rows(
+                embeddings, group=get_parallel().tp_group
+            )
+        key, _ = self.key_proj(embeddings)
+        value, _ = self.value_proj(embeddings)
+        gated_value, gated_value_normed = self._gate_values(
+            key, value, hidden_states, batch
+        )
         if (
             not _is_npu
             and self.ple_embedding.enable_ple_fusion
