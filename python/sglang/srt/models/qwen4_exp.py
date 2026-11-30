@@ -125,6 +125,10 @@ if _is_npu:
         can_use_ple_window_ids,
         ple_window_ids,
     )
+    from sgl_kernel_npu.operators.hyper_conn.hc_prefill_combine_norm import (
+        can_use_hc_prefill_combine_norm,
+        hc_prefill_combine_norm,
+    )
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
     from sgl_kernel_npu.operators.mamba.store_verify_windows import (
         can_use_store_verify_windows,
@@ -1876,6 +1880,13 @@ class Qwen4ExpLayerExtensionMixin:
         self._ple_forward_batch = None
         self._ple_batch = None
         self._hc_norms = None
+        self._prefill_norm_pair = None
+        self._prefill_norm_active = False
+        self._fuse_prefill_norm = False
+        if _is_npu:
+            self._fuse_prefill_norm = (
+                is_npu_arch22() and self.hc_count == 4 and self.hidden_size == 2560
+            )
 
         # The gated reads normalize the streams themselves, so these layers
         # have neither of the norms their base class builds.
@@ -1935,7 +1946,7 @@ class Qwen4ExpLayerExtensionMixin:
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
 
     @contextmanager
-    def hc_norms(self, prepared_norm, next_norm):
+    def hc_norms(self, prepared_norm, next_norm, mode):
         norms = _HCNorms(prepared_norm, next_norm)
         # A prepared norm can only follow its residual without row movement.
         self._hc_norms = (
@@ -1947,9 +1958,14 @@ class Qwen4ExpLayerExtensionMixin:
             and get_moe_a2a_backend().is_none()
             else None
         )
+        self._prefill_norm_active = (
+            self._fuse_prefill_norm and mode == ForwardMode.EXTEND
+        )
         try:
             yield norms
         finally:
+            self._prefill_norm_active = False
+            self._prefill_norm_pair = None
             self._hc_norms = None
 
     def _widen_streams(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1974,6 +1990,29 @@ class Qwen4ExpLayerExtensionMixin:
         return self.attn_hyper_connection.mix(residual, prepared_norm=prepared_norm)
 
     def _attn_combine(self, hidden_states, residuals):
+        if (
+            self._prefill_norm_active
+            # The fused combine and norm was faster on long prefill batches.
+            and hidden_states.shape[0] >= 128
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            residual, normed, _ = residuals
+            weight = self.attn_hyper_connection.block_inject_weight.weight
+            logits = torch.mm(normed, weight.T, out_dtype=torch.float32)
+            norm = self.mlp_hyper_connection.hc_norm
+            if can_use_hc_prefill_combine_norm(
+                residual, hidden_states, logits, norm.weight, self.hc_count
+            ):
+                combined, normalized = hc_prefill_combine_norm(
+                    residual,
+                    hidden_states,
+                    logits,
+                    norm.weight,
+                    norm.variance_epsilon,
+                    self.hc_count,
+                )
+                self._prefill_norm_pair = (combined, normalized)
+                return combined
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.ffn_input = (
@@ -1984,8 +2023,18 @@ class Qwen4ExpLayerExtensionMixin:
         return hidden_states
 
     def _ffn_mix(self, residual):
-        prepared_norm = self._hc_norms.ffn_input if self._hc_norms is not None else None
-        return self.mlp_hyper_connection.mix(residual, prepared_norm=prepared_norm)
+        prepared_norm = (
+            self._hc_norms.ffn_input if self._hc_norms is not None else None
+        )
+        if self._prefill_norm_pair is not None:
+            combined, prepared = self._prefill_norm_pair
+            self._prefill_norm_pair = None
+            # A parallel boundary may have gathered or scattered these rows.
+            if combined is residual:
+                prepared_norm = prepared
+        return self.mlp_hyper_connection.mix(
+            residual, prepared_norm=prepared_norm
+        )
 
     def _ffn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
@@ -2497,7 +2546,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 next_norm = self.hyper_connection_mixer.hc_norm
             with (
                 get_global_expert_distribution_recorder().with_current_layer(i),
-                layer.hc_norms(prepared_norm, next_norm) as norms,
+                layer.hc_norms(
+                    prepared_norm, next_norm, forward_batch.forward_mode
+                ) as norms,
             ):
                 hidden_states = layer(
                     positions=positions,
