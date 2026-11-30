@@ -1072,6 +1072,8 @@ class Envs:
     # Ascend MemCache (HiCache L3); see https://gitcode.com/Ascend/memcache
     # ===================================================================
     SGLANG_HICACHE_MEMCACHE_CONFIG_PATH = EnvStr(None)
+    # Keep greedy Qwen verify logits local until each TP shard has a winner.
+    SGLANG_NPU_QWEN4_GREEDY_SHARDS = EnvBool(False)
     SGLANG_NPU_MEMCACHE_ENABLE_WARMUP = EnvBool(False)
 
     # ===================================================================
