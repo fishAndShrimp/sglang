@@ -7,8 +7,20 @@
 | 版本日期 | SGLang 框架提交 | sgl-kernel-npu 算子提交 | 含配套启动脚本和数据集的 SGLang 提交 |
 |---|---|---|---|
 | 2026-12-01 | [`9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8`](https://github.com/sgl-project/sglang/commit/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) | [`2415c348f5b1dbbd603acc07a42e19c150e2175b`](https://github.com/sgl-project/sgl-kernel-npu/commit/2415c348f5b1dbbd603acc07a42e19c150e2175b) | [`bface5a46e7ee1480746f908856290c63614f403`](https://github.com/sgl-project/sglang/tree/bface5a46e7ee1480746f908856290c63614f403/benchmark/qwen38_flash_next) |
+| 2026-12-02（MC2 修复） | [`0f4e7f6a9936893ae790defba448a729e618daf5`](https://github.com/fishAndShrimp/sglang/commit/0f4e7f6a9936893ae790defba448a729e618daf5) | [`2415c348f5b1dbbd603acc07a42e19c150e2175b`](https://github.com/sgl-project/sgl-kernel-npu/commit/2415c348f5b1dbbd603acc07a42e19c150e2175b) | [`fb21a928a34638cf6b11ff21153e3963508eb7b6`](https://github.com/fishAndShrimp/sglang/tree/fb21a928a34638cf6b11ff21153e3963508eb7b6/benchmark/qwen38_flash_next) |
 
-以下以 2026-12-01 为例。每个仓都从同一个父目录开始克隆，例如让 `sglang/` 和 `sgl-kernel-npu/` 并排存放。如果已经从对应的官方仓克隆过，进入该仓，直接执行示例里的 `git fetch` 和 `git checkout` 即可。
+**MC2 修复补丁只新增了 4 行框架代码。** 它把 decode 用的固定 mask 表登记为模型 buffer，让训练和推理切换时，SGLang 能随权重显存一起恢复这张表。算子版本、启动脚本和数据集与 12 月 1 日版相同。下文的性能和精度数据来自 12 月 1 日版。修复版的 NPU RL 流程待复测。
+
+要同时取到 **MC2 修复版、启动脚本和数据集**，在已克隆的 SGLang 仓里运行下面两条命令。
+
+```bash
+git fetch --depth 1 https://github.com/fishAndShrimp/sglang.git fb21a928a34638cf6b11ff21153e3963508eb7b6
+git checkout fb21a928a34638cf6b11ff21153e3963508eb7b6
+```
+
+已有启动脚本、只需要修复版框架时，两条命令都换用表中第二列的 `0f4e7f6a9936893ae790defba448a729e618daf5`。配套算子的编译安装见下文。
+
+以下框架示例使用 2026-12-01 版。每个仓都从同一个父目录开始克隆，例如让 `sglang/` 和 `sgl-kernel-npu/` 并排存放。如果已经从对应的官方仓克隆过，进入该仓，直接执行示例里的 `git fetch` 和 `git checkout` 即可。
 
 **框架选项一：只取框架。** 已有自己的启动脚本时可选这一项。
 
