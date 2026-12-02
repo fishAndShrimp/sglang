@@ -664,6 +664,10 @@ class FusedMoE(torch.nn.Module):
         expert_mask = getattr(self.dispatcher, "expert_mask_gpu", None)
         if expert_mask is not None:
             self.register_buffer("expert_mask_gpu", expert_mask, persistent=False)
+        # Restore the MC2 mask table in place when the model weights are resumed.
+        mc2_mask = getattr(self.dispatcher, "_mc2_mask", None)
+        if mc2_mask is not None:
+            self.register_buffer("_mc2_mask", mc2_mask, persistent=False)
         self._use_ascend_fuseep = get_moe_a2a_backend().is_ascend_fuseep()
         # Expose swigluoai alpha/clamp on the layer so deepep's W8A8 apply
         # (apply_without_routing_weights) picks swiglu_oai_quant instead of plain
