@@ -8,6 +8,7 @@ from functools import lru_cache
 from itertools import accumulate, groupby
 
 import torch
+import torch.nn.functional as F
 from sgl_kernel_npu.operators import attention
 from sgl_kernel_npu.operators.indexer import lightning_indexer_v2
 from sgl_kernel_npu.operators.norm import can_use_qsa_rmsnorm_mrope, qsa_rmsnorm_mrope
@@ -17,6 +18,7 @@ from sglang.srt.layers.attention.qsa.metadata import compressed_decode_view
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QSAMTPSharedSparseIndices,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -252,6 +254,18 @@ class LightningIndexerMetadata:
         return blocks
 
 
+def _slice_prefill_requests(sizes, lengths, rows):
+    """Count local queries and trim the key history to each request's last local query."""
+    local_sizes, local_lengths = [], []
+    for start, size, length in zip(accumulate(sizes, initial=0), sizes, lengths):
+        end = start + size
+        stop = min(end, rows.stop)
+        count = max(0, stop - max(start, rows.start))
+        local_sizes.append(count)
+        local_lengths.append(length - (end - stop) if count else 0)
+    return local_sizes, local_lengths
+
+
 class NPUQSAMetadata:
     """Batch-owned inputs for block selection and attention on NPU."""
 
@@ -274,6 +288,7 @@ class NPUQSAMetadata:
         self.short_blocks = None
         self.paged = None
         self.prefill = []
+        self.prefill_layout = None
         lengths = indexer_metadata.sequence_lengths
         pages = (
             indexer_metadata.graph_compressed_page_table
@@ -335,12 +350,22 @@ class NPUQSAMetadata:
                     self.index_heads,
                 )
             return
-        self._prepare_prefill(indexer_metadata, batch.extend_seq_lens_cpu, pages, heads)
-
-    def _prepare_prefill(self, indexer_metadata, sizes, pages, heads):
-        """Choose which queries need top-k and which requests use FIA or GBSA."""
-        ends = list(accumulate(sizes, initial=0))
+        sizes = batch.extend_seq_lens_cpu
         lengths = indexer_metadata.prefill_sequence_lengths_cpu
+        if (
+            mode == ForwardMode.EXTEND
+            and indexer_metadata.prefill_tp_layout is not None
+            # Long-prefill tuning: avoid a collective for fewer than 1024 rows,
+            # or when every row already fits in the 512 visible blocks.
+            and self.visible.numel() >= 1024
+            and any(size and length >= 513 * 4 for size, length in zip(sizes, lengths))
+        ):
+            self.prefill_layout = indexer_metadata.prefill_tp_layout
+        self._prepare_prefill(sizes, lengths, pages, heads)
+
+    def _prepare_indexer(self, sizes, lengths, visible, pages):
+        """Prepare top-k inputs only for rows with more than 512 visible blocks."""
+        ends = list(accumulate(sizes, initial=0))
         scoring_rows, requests, scoring_sizes = [], [], []
         for i, (size, length) in enumerate(zip(sizes, lengths)):
             # Once 513 complete blocks are visible the indexer must rank them.
@@ -350,14 +375,13 @@ class NPUQSAMetadata:
                 scoring_sizes.append(count)
                 scoring_rows.append(range(ends[i + 1] - count, ends[i + 1]))
         total = sum(scoring_sizes)
-        if total < ends[-1]:
+        if total < ends[-1] or not total:
             ranks = torch.arange(512, device=pages.device, dtype=torch.int32)
             self.short_blocks = torch.where(
-                ranks < (self.visible // 4)[:, None], ranks, -1
+                ranks < (visible // 4)[:, None], ranks, -1
             )
         if total:
             rows = None
-            visible = self.visible
             if total < ends[-1]:
                 rows = torch.cat(
                     [
@@ -374,7 +398,9 @@ class NPUQSAMetadata:
             )
             self.indexer = LightningIndexerMetadata(
                 pages.index_select(0, req),
-                indexer_metadata.sequence_lengths.index_select(0, req),
+                torch.tensor(
+                    [lengths[i] for i in requests], device=pages.device, dtype=torch.int32
+                ),
                 visible,
                 cu_q,
                 self.index_heads,
@@ -382,6 +408,16 @@ class NPUQSAMetadata:
                 short_blocks=self.short_blocks,
             )
 
+    def _prepare_prefill(self, sizes, lengths, pages, heads):
+        """Prepare the local indexer and the full prefill attention plan."""
+        if self.prefill_layout is None:
+            self._prepare_indexer(sizes, lengths, self.visible, pages)
+        else:
+            rows = self.prefill_layout.indexer_slice
+            local_sizes, local_lengths = _slice_prefill_requests(sizes, lengths, rows)
+            self._prepare_indexer(local_sizes, local_lengths, self.visible[rows], pages)
+
+        ends = list(accumulate(sizes, initial=0))
         live = (i for i, size in enumerate(sizes) if size)
         for long_prefix, group in groupby(
             live, lambda i: lengths[i] - sizes[i] >= 24 * 1024
@@ -398,7 +434,9 @@ class NPUQSAMetadata:
                 plan = GBSAMetadata(
                     pages.index_select(0, req),
                     cu_q,
-                    indexer_metadata.sequence_lengths.index_select(0, req),
+                    torch.tensor(
+                        [lengths[i] for i in group], device=pages.device, dtype=torch.int32
+                    ),
                     self.visible[rows],
                     heads,
                     max(sizes[i] for i in group),
@@ -440,12 +478,28 @@ class NPUQSAMetadata:
 
     def select(self, q, pool, layer_id):
         """Keep all blocks when they fit, or let the indexer choose up to 512."""
-        if self.indexer is None:
-            return self.short_blocks
-        cache = pool.get_qsa_compressed_k_buffer(layer_id).view(
-            -1, pool.qsa_compressed_page_size, 1, 128
+        blocks = self.short_blocks
+        if self.indexer is not None:
+            cache = pool.get_qsa_compressed_k_buffer(layer_id).view(
+                -1, pool.qsa_compressed_page_size, 1, 128
+            )
+            blocks = self.indexer.select(q, cache)
+        layout = self.prefill_layout
+        if layout is None:
+            return blocks
+
+        width = layout.rows_per_rank
+        if blocks.size(0) != width:
+            blocks = F.pad(blocks, (0, 0, 0, width - blocks.size(0)), value=-1)
+        group = get_parallel().attn_tp_group
+        gathered = blocks.new_empty((group.world_size * width, blocks.size(1)))
+        group.all_gather_into_tensor(gathered, blocks.contiguous())
+        # Ranks are grouped by KV head. Restore query order before attention.
+        return (
+            gathered.view(layout.num_kv_groups, -1, width, blocks.size(1))
+            .transpose(0, 1)
+            .reshape(-1, blocks.size(1))[: self.visible.numel()]
         )
-        return self.indexer.select(q, cache)
 
     def attend(self, q, k, v, blocks, scale):
         """Run each group's attention kernel and return results in query order."""

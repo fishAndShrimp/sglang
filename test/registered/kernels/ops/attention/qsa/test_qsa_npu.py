@@ -429,5 +429,49 @@ def test_qsa_pool_write_and_padding(monkeypatch, fia):
             torch.testing.assert_close(flat[locations.long()], updates, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("parts", (2, 8))
+def test_prefill_indexer_shard_keeps_query_endpoints(parts):
+    from itertools import accumulate
+
+    from sglang.srt.hardware_backend.npu.attention.qsa import (
+        NPUQSAMetadata,
+        _slice_prefill_requests,
+    )
+
+    # The first shard starts below top-k. The last row of the long request and
+    # the first of the next request can land on the same rank.
+    sizes = [1025, 0, 7, 11]
+    prefixes = [2049, 0, 2, 4095]
+    lengths = [prefix + size for prefix, size in zip(prefixes, sizes)]
+    ends = list(accumulate(sizes, initial=0))
+    visible = torch.tensor(
+        [p + row + 1 for p, size in zip(prefixes, sizes) for row in range(size)],
+        dtype=torch.int32,
+        device="npu",
+    )
+    pages_per_request = (max(lengths) + 127) // 128
+    pages = torch.arange(
+        len(sizes) * pages_per_request, dtype=torch.int32, device="npu"
+    ).view(len(sizes), -1)
+    cache = _index_keys(pages.numel() * 32).view(-1, 32, 1, 128)
+    q = torch.ones(ends[-1], 4, 128, dtype=torch.bfloat16, device="npu")
+
+    def select(shard):
+        plan = NPUQSAMetadata.__new__(NPUQSAMetadata)
+        plan.visible, plan.index_heads = visible, q.size(1)
+        plan.indexer = plan.short_blocks = None
+        rows = shard or slice(0, ends[-1])
+        local_sizes, local_lengths = _slice_prefill_requests(sizes, lengths, rows)
+        plan._prepare_indexer(local_sizes, local_lengths, visible[rows], pages)
+        if plan.indexer is None:
+            return plan.short_blocks
+        return plan.indexer.select(q if shard is None else q[shard], cache)
+
+    width = (ends[-1] + parts - 1) // parts
+    local = torch.cat([select(slice(i * width, (i + 1) * width)) for i in range(parts)])
+    expected = select(None)
+    assert torch.equal(local.sort(1).values, expected.sort(1).values)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
