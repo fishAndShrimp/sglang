@@ -8,7 +8,9 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatche
 
 @pytest.mark.parametrize("capacity", (64, 128, 256))
 def test_mc2_padding(capacity):
-    state = SimpleNamespace(_pad_buffers={})
+    state = SimpleNamespace(
+        _pad_buffers={}, _mc2_mask=torch.arange(2 * capacity, device="npu") < capacity
+    )
     masks = {}
     for rows in (1, capacity - 1, 2, 0, capacity):
         x = torch.ones(rows, 8, dtype=torch.bfloat16, device="npu")
