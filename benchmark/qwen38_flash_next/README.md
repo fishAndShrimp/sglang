@@ -1,15 +1,29 @@
 # 在 A3 上复现 Qwen3.8-Flash-Next 的性能
 
-## 运行前先准备两个 PR
+## 按交接日期准备框架、算子和启动脚本
 
-**框架仓用 SGLang PR #52107。** 有两种选法：
+复现哪次交接，就用表中同一行的三个提交。两个 PR 会继续更新，可用来查看开发进度。[框架 PR #52107](https://github.com/sgl-project/sglang/pull/52107) · [算子 PR #1076](https://github.com/sgl-project/sgl-kernel-npu/pull/1076)
 
-- 直接使用交接分支 `repro/qwen38-flash-next-a3`，里面已经有框架 PR 的代码、启动脚本和数据集。[交接分支](https://github.com/fishAndShrimp/sglang/tree/repro/qwen38-flash-next-a3/benchmark/qwen38_flash_next)
-- 把自己的 SGLang 仓切到框架 PR 的提交 `9b4f4d02a0`，再把交接分支里的整个 `benchmark/qwen38_flash_next` 目录复制过来。两种选法的框架代码相同。[框架 PR #52107](https://github.com/sgl-project/sglang/pull/52107)
+| 交接日期 | SGLang 框架提交 | sgl-kernel-npu 算子提交 | 含配套启动脚本和数据集的 SGLang 提交 |
+|---|---|---|---|
+| 2026-12-01 | [`9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8`](https://github.com/fishAndShrimp/sglang/commit/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) | [`2415c348f5b1dbbd603acc07a42e19c150e2175b`](https://github.com/fishAndShrimp/sgl-kernel-npu/commit/2415c348f5b1dbbd603acc07a42e19c150e2175b) | [`bface5a46e7ee1480746f908856290c63614f403`](https://github.com/fishAndShrimp/sglang/tree/bface5a46e7ee1480746f908856290c63614f403/benchmark/qwen38_flash_next) |
 
-**算子仓用 sgl-kernel-npu PR #1076**，对应提交 `2415c348f5`。在 CANN 9.2.0 的 SGLang 镜像内，进入算子仓根目录，用启动服务的 Python 环境编译并安装 wheel。这个版本把 QSA 所需的 GBSA 算子放在 `ops_transformer` 构建配置里。[算子 PR #1076](https://github.com/sgl-project/sgl-kernel-npu/pull/1076)
+**框架有两种用法。** 从零开始，最方便的是直接取最后一列的提交，框架、脚本和数据集都在里面。已经在用第二列框架提交的同事，也可以继续用自己的仓，只从最后一列复制整个 `benchmark/qwen38_flash_next/` 目录。12 月 1 日这两个 SGLang 提交的差异全部在这个目录里。
+
+下面以 2026-12-01 交接版为例，下载带脚本的 SGLang：
 
 ```bash
+git clone --no-checkout --depth 1 --branch repro/qwen38-flash-next-a3 https://github.com/fishAndShrimp/sglang.git
+cd sglang
+git fetch --depth 1 origin bface5a46e7ee1480746f908856290c63614f403
+git checkout --detach bface5a46e7ee1480746f908856290c63614f403
+```
+
+**算子仓需要重新编译。** 在 CANN 9.2.0 的 SGLang 镜像中，进入自己的 `sgl-kernel-npu` 仓根目录，切到表中同日的算子提交，用启动服务的 Python 环境编译并安装 wheel。该版本的 `ops_transformer` 构建配置包含 QSA 所需的 GBSA。
+
+```bash
+git fetch --depth 1 https://github.com/fishAndShrimp/sgl-kernel-npu.git 2415c348f5b1dbbd603acc07a42e19c150e2175b
+git checkout --detach 2415c348f5b1dbbd603acc07a42e19c150e2175b
 python3 setup.py --arch-version 2201 --third-party ops_transformer
 python3 -m pip install --no-deps --force-reinstall output/sgl_kernel_npu-*.whl
 ```
@@ -58,14 +72,7 @@ CHUNKED_PREFILL_SIZE=49152 bash benchmark/qwen38_flash_next/serve_tp16.sh
 
 ## 获取、解包和查看数据集
 
-输入随交接分支提供。还没下载时，可运行：
-
-```bash
-git clone --depth 1 --branch repro/qwen38-flash-next-a3 https://github.com/fishAndShrimp/sglang.git
-cd sglang
-```
-
-在仓库根目录运行一次，脚本会校验 ZIP 并生成可读输入和官方客户端用的 JSONL：
+输入 ZIP 随表中最后一列的启动脚本一起提供。在准备好的 SGLang 仓根目录运行一次，脚本会校验 ZIP 并生成可读输入和官方客户端用的 JSONL：
 
 ```bash
 python3 benchmark/qwen38_flash_next/unpack_mixed.py
@@ -82,7 +89,7 @@ A、B、C、D 四组各有 256 条不同的合成请求，组与组之间互不�
 
 例如，`A032` 是 A 组的 32 条，含 16 条纯文本和 16 条图文。`D064` 是 D 组的 64 条，含 32 条纯文本和 32 条图文。在解包目录 `serving_inputs_v1/` 里打开 `A032.jsonl` 就能读原文，`images/` 里是对应的图片。旧的 32 条纯文本对照输入单独保存在脚本旁的 `prompts.jsonl`。
 
-## 两个 PR 的实测精度
+## 2026-12-01 交接版的实测精度
 
 | 评测集 | 并行配置 | 答对 / 总题数 | 准确率 |
 |---|---|---:|---:|
@@ -134,7 +141,7 @@ for run in A1 B1 B2 A2 A3 B3; do
 done
 ```
 
-| 官方客户端整批 E2E（秒，第 2、3 轮均值） | A032 | B032 | A064 | B064 | A096 | B096 |
+| 2026-12-01 交接版整批 E2E（秒，第 2、3 轮均值） | A032 | B032 | A064 | B064 | A096 | B096 |
 |---|---:|---:|---:|---:|---:|---:|
 | TP8 | 113.87 | 114.81 | 205.64 | 213.00 | 284.63 | 283.46 |
 | TP16（请求固定分组） | 81.45 | 82.76 | 114.14 | 113.98 | 140.78 | 142.38 |
