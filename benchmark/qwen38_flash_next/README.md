@@ -2,28 +2,41 @@
 
 ## 按交接日期准备框架、算子和启动脚本
 
-复现哪次交接，就用表中同一行的三个提交。两个 PR 会继续更新，可用来查看开发进度。[框架 PR #52107](https://github.com/sgl-project/sglang/pull/52107) · [算子 PR #1076](https://github.com/sgl-project/sgl-kernel-npu/pull/1076)
+按交接日期选一行。SGLang 框架从第二列和最后一列中选一个，再配上同一行第三列的算子仓。两个 PR 会继续更新，可用来查看开发进度。[框架 PR #52107](https://github.com/sgl-project/sglang/pull/52107) · [算子 PR #1076](https://github.com/sgl-project/sgl-kernel-npu/pull/1076)
 
 | 交接日期 | SGLang 框架提交 | sgl-kernel-npu 算子提交 | 含配套启动脚本和数据集的 SGLang 提交 |
 |---|---|---|---|
-| 2026-12-01 | [`9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8`](https://github.com/fishAndShrimp/sglang/commit/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) | [`2415c348f5b1dbbd603acc07a42e19c150e2175b`](https://github.com/fishAndShrimp/sgl-kernel-npu/commit/2415c348f5b1dbbd603acc07a42e19c150e2175b) | [`bface5a46e7ee1480746f908856290c63614f403`](https://github.com/fishAndShrimp/sglang/tree/bface5a46e7ee1480746f908856290c63614f403/benchmark/qwen38_flash_next) |
+| 2026-12-01 | [`9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8`](https://github.com/sgl-project/sglang/commit/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) | [`2415c348f5b1dbbd603acc07a42e19c150e2175b`](https://github.com/sgl-project/sgl-kernel-npu/commit/2415c348f5b1dbbd603acc07a42e19c150e2175b) | [`bface5a46e7ee1480746f908856290c63614f403`](https://github.com/sgl-project/sglang/tree/bface5a46e7ee1480746f908856290c63614f403/benchmark/qwen38_flash_next) |
 
-**框架有两种用法。** 从零开始，最方便的是直接取最后一列的提交，框架、脚本和数据集都在里面。已经在用第二列框架提交的同事，也可以继续用自己的仓，只从最后一列复制整个 `benchmark/qwen38_flash_next/` 目录。12 月 1 日这两个 SGLang 提交的差异全部在这个目录里。
+以下以 2026-12-01 为例。每个仓都从同一个父目录开始克隆，例如让 `sglang/` 和 `sgl-kernel-npu/` 并排存放。如果已经从对应的官方仓克隆过，进入该仓，直接执行示例里的 `git fetch` 和 `git checkout` 即可。
 
-下面以 2026-12-01 交接版为例，下载带脚本的 SGLang：
+**框架选项一：只取框架。** 已有自己的启动脚本时可选这一项。
 
 ```bash
-git clone --no-checkout --depth 1 --branch repro/qwen38-flash-next-a3 https://github.com/fishAndShrimp/sglang.git
+git clone --depth 1 https://github.com/sgl-project/sglang.git
 cd sglang
-git fetch --depth 1 origin bface5a46e7ee1480746f908856290c63614f403
-git checkout --detach bface5a46e7ee1480746f908856290c63614f403
+git fetch --depth 1 origin 9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8
+git checkout 9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8
 ```
 
-**算子仓需要重新编译。** 在 CANN 9.2.0 的 SGLang 镜像中，进入自己的 `sgl-kernel-npu` 仓根目录，切到表中同日的算子提交，用启动服务的 Python 环境编译并安装 wheel。该版本的 `ops_transformer` 构建配置包含 QSA 所需的 GBSA。
+**框架选项二：同时取启动脚本和数据集。** 从零复现推荐这一项。框架代码和选项一相同，额外内容都在 `benchmark/qwen38_flash_next/`。已选第一项的同事也可以单独复制这个目录。
 
 ```bash
-git fetch --depth 1 https://github.com/fishAndShrimp/sgl-kernel-npu.git 2415c348f5b1dbbd603acc07a42e19c150e2175b
-git checkout --detach 2415c348f5b1dbbd603acc07a42e19c150e2175b
+git clone --depth 1 https://github.com/sgl-project/sglang.git
+cd sglang
+git fetch --depth 1 origin bface5a46e7ee1480746f908856290c63614f403
+git checkout bface5a46e7ee1480746f908856290c63614f403
+```
+
+**获取、编译并安装配套算子。** 两种框架选项都搭配这个提交。在 CANN 9.2.0 的 SGLang 镜像中，用启动服务的 Python 环境执行以下命令。`ops_transformer` 构建配置包含 QSA 所需的 GBSA。
+
+```bash
+git clone --depth 1 https://github.com/sgl-project/sgl-kernel-npu.git
+cd sgl-kernel-npu
+git fetch --depth 1 origin 2415c348f5b1dbbd603acc07a42e19c150e2175b
+git checkout 2415c348f5b1dbbd603acc07a42e19c150e2175b
+
+# 在当前 sgl-kernel-npu 仓库根目录编译并安装
 python3 setup.py --arch-version 2201 --third-party ops_transformer
 python3 -m pip install --no-deps --force-reinstall output/sgl_kernel_npu-*.whl
 ```
