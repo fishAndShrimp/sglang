@@ -1,10 +1,10 @@
 # 在 A3 上复现 Qwen3.8-Flash-Next 的性能
 
-## 按交接日期准备框架、算子和启动脚本
+## 按版本日期准备框架、算子和启动脚本
 
-按交接日期选一行。SGLang 框架从第二列和最后一列中选一个，再配上同一行第三列的算子仓。两个 PR 会继续更新，可用来查看开发进度。[框架 PR #52107](https://github.com/sgl-project/sglang/pull/52107) · [算子 PR #1076](https://github.com/sgl-project/sgl-kernel-npu/pull/1076)
+按版本日期选一行。SGLang 框架从第二列和最后一列中选一个，再配上同一行第三列的算子仓。两个 PR 会继续更新，可用来查看开发进度。[框架 PR #52107](https://github.com/sgl-project/sglang/pull/52107) · [算子 PR #1076](https://github.com/sgl-project/sgl-kernel-npu/pull/1076)
 
-| 交接日期 | SGLang 框架提交 | sgl-kernel-npu 算子提交 | 含配套启动脚本和数据集的 SGLang 提交 |
+| 版本日期 | SGLang 框架提交 | sgl-kernel-npu 算子提交 | 含配套启动脚本和数据集的 SGLang 提交 |
 |---|---|---|---|
 | 2026-12-01 | [`9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8`](https://github.com/sgl-project/sglang/commit/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) | [`2415c348f5b1dbbd603acc07a42e19c150e2175b`](https://github.com/sgl-project/sgl-kernel-npu/commit/2415c348f5b1dbbd603acc07a42e19c150e2175b) | [`bface5a46e7ee1480746f908856290c63614f403`](https://github.com/sgl-project/sglang/tree/bface5a46e7ee1480746f908856290c63614f403/benchmark/qwen38_flash_next) |
 
@@ -19,7 +19,7 @@ git fetch --depth 1 origin 9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8
 git checkout 9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8
 ```
 
-**框架选项二：同时取启动脚本和数据集。** 从零复现推荐这一项。框架代码和选项一相同，额外内容都在 `benchmark/qwen38_flash_next/`。已选第一项的同事也可以单独复制这个目录。
+**框架选项二：同时取启动脚本和数据集。** 从零复现推荐这一项。框架代码和选项一相同，额外内容都在 `benchmark/qwen38_flash_next/`。使用选项一时，也可以从此提交单独复制这个目录。
 
 ```bash
 git clone --depth 1 https://github.com/sgl-project/sglang.git
@@ -102,7 +102,7 @@ A、B、C、D 四组各有 256 条不同的合成请求，组与组之间互不�
 
 例如，`A032` 是 A 组的 32 条，含 16 条纯文本和 16 条图文。`D064` 是 D 组的 64 条，含 32 条纯文本和 32 条图文。在解包目录 `serving_inputs_v1/` 里打开 `A032.jsonl` 就能读原文，`images/` 里是对应的图片。旧的 32 条纯文本对照输入单独保存在脚本旁的 `prompts.jsonl`。
 
-## 2026-12-01 交接版的实测精度
+## 2026-12-01 版本的实测精度
 
 | 评测集 | 并行配置 | 答对 / 总题数 | 准确率 |
 |---|---|---:|---:|
@@ -154,7 +154,7 @@ for run in A1 B1 B2 A2 A3 B3; do
 done
 ```
 
-| 2026-12-01 交接版整批 E2E（秒，第 2、3 轮均值） | A032 | B032 | A064 | B064 | A096 | B096 |
+| 2026-12-01 版本整批 E2E（秒，第 2、3 轮均值） | A032 | B032 | A064 | B064 | A096 | B096 |
 |---|---:|---:|---:|---:|---:|---:|
 | TP8 | 113.87 | 114.81 | 205.64 | 213.00 | 284.63 | 283.46 |
 | TP16（请求固定分组） | 81.45 | 82.76 | 114.14 | 113.98 | 140.78 | 142.38 |
