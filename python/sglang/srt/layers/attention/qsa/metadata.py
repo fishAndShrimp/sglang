@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     gather_qsa_compressed_keys,
     qsa_fast_topk,
 )
+from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 
 if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAMetadata
@@ -99,6 +100,7 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     defer_block_expansion: bool = False
     # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
     prefill_sequence_lengths_cpu: Optional[Tuple[int, ...]] = None
+    prefill_tp_layout: Optional[QSAPrefillTPLayout] = None
 
     # The NPU indexer and attention backend share this batch's metadata.
     npu_qsa: Optional[NPUQSAMetadata] = None
