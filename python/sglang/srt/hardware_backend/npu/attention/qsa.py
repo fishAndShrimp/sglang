@@ -409,7 +409,11 @@ class NPUQSAMetadata:
             )
 
     def _prepare_prefill(self, sizes, lengths, pages, heads):
-        """Prepare the local indexer and the full prefill attention plan."""
+        """Match indexer and attention queries to their own request lengths."""
+        # Choose FIA or GBSA from the original prefix, even for a partial request.
+        long_prefix = [
+            length - size >= 24 * 1024 for size, length in zip(sizes, lengths)
+        ]
         if self.prefill_layout is None:
             self._prepare_indexer(sizes, lengths, self.visible, pages)
         else:
@@ -417,13 +421,17 @@ class NPUQSAMetadata:
             local_sizes, local_lengths = _slice_prefill_requests(sizes, lengths, rows)
             self._prepare_indexer(local_sizes, local_lengths, self.visible[rows], pages)
 
+            rows = self.prefill_layout.attention_slice
+            sizes, lengths = _slice_prefill_requests(sizes, lengths, rows)
+            self.visible = self.visible[rows]
+            # Peers with the same KV head contribute their Q heads to these rows.
+            heads = (self.prefill_layout.ranks_per_kv_group * heads[0], *heads[1:])
+
         ends = list(accumulate(sizes, initial=0))
         live = (i for i, size in enumerate(sizes) if size)
-        for long_prefix, group in groupby(
-            live, lambda i: lengths[i] - sizes[i] >= 24 * 1024
-        ):
+        for use_gbsa, group in groupby(live, key=long_prefix.__getitem__):
             group = list(group)
-            if long_prefix:
+            if use_gbsa:
                 rows = slice(ends[group[0]], ends[group[-1] + 1])
                 req = torch.tensor(group, device=pages.device)
                 cu_q = torch.tensor(
@@ -488,24 +496,24 @@ class NPUQSAMetadata:
         if layout is None:
             return blocks
 
-        width = layout.rows_per_rank
-        if blocks.size(0) != width:
-            blocks = F.pad(blocks, (0, 0, 0, width - blocks.size(0)), value=-1)
-        group = get_parallel().attn_tp_group
-        gathered = blocks.new_empty((group.world_size * width, blocks.size(1)))
-        group.all_gather_into_tensor(gathered, blocks.contiguous())
-        # Ranks are grouped by KV head. Restore query order before attention.
-        return (
-            gathered.view(layout.num_kv_groups, -1, width, blocks.size(1))
-            .transpose(0, 1)
-            .reshape(-1, blocks.size(1))[: self.visible.numel()]
-        )
+        return layout.exchange_blocks(blocks, self.visible.numel())
 
     def attend(self, q, k, v, blocks, scale):
         """Run each group's attention kernel and return results in query order."""
         k, v = k.view(-1, 128, *k.shape[-2:]), v.view(-1, 128, *v.shape[-2:])
         if self.paged is not None:
             return self.paged.attend(q, k, v, blocks, scale)
+        layout = self.prefill_layout
+        exchange_heads = layout is not None and layout.ranks_per_kv_group > 1
+        if exchange_heads:
+            local_rows = layout.num_kv_groups * layout.rows_per_rank
+            _, heads, dim = q.shape
+            # All-to-all packs by sender. FIA/GBSA group all heads of a token together.
+            q = (
+                q.view(-1, local_rows, heads, dim)
+                .transpose(0, 1)
+                .reshape(local_rows, -1, dim)[: self.visible.numel()]
+            )
         out = torch.empty_like(q, memory_format=torch.contiguous_format)
         for rows, pages, length, plan in self.prefill:
             if plan is None:
@@ -522,6 +530,15 @@ class NPUQSAMetadata:
                 )
             else:
                 out[rows] = plan.attend(q[rows], k, v, blocks[rows], scale)
+        if exchange_heads:
+            if out.size(0) < local_rows:
+                out = F.pad(out, (0, 0, 0, 0, 0, local_rows - out.size(0)))
+            # Restore sender order for the return all-to-all.
+            out = (
+                out.view(local_rows, -1, heads, dim)
+                .transpose(0, 1)
+                .reshape(-1, heads, dim)
+            )
         return out
 
 

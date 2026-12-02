@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend_module
-from sglang.srt.layers.attention.qsa import kernel, mqa, qsa_indexer
+from sglang.srt.layers.attention.qsa import kernel, mqa, tp_shard
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
     build_qsa_row_ranges,
@@ -195,7 +195,7 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
         assert (sent[:, -3:] == -1).all().item()
         return full_blocks[4096:7168]
 
-    monkeypatch.setattr(qsa_indexer, "qsa_all_to_all", exchange)
+    monkeypatch.setattr(tp_shard, "qsa_all_to_all", exchange)
     actual = QSAIndexer.forward_npu(
         indexer,
         q,
@@ -471,6 +471,46 @@ def test_prefill_indexer_shard_keeps_query_endpoints(parts):
     local = torch.cat([select(slice(i * width, (i + 1) * width)) for i in range(parts)])
     expected = select(None)
     assert torch.equal(local.sort(1).values, expected.sort(1).values)
+
+
+def test_block_attention_tp_restores_sender_heads_and_padding():
+    from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAMetadata
+
+    # Rank 1 gets rows 4..6 plus one padding row from each of two Q-head owners.
+    layout = QSAPrefillTPLayout.build(7, tp_size=4, rank=1, num_kv_groups=2)
+    sizes, lengths = [5, 2], [80, 24578]  # FIA then GBSA
+    visible = torch.tensor([76, 77, 78, 79, 80, 24577, 24578], device="npu")
+    pages = torch.arange(386, device="npu", dtype=torch.int32).reshape(2, 193)
+    ranks = torch.arange(512, device="npu", dtype=torch.int32)
+    blocks = torch.where(ranks < (visible // 4)[:, None], ranks, -1)
+    torch.manual_seed(42)
+    k, v = [
+        torch.randn(386, 128, 1, 256, device="npu", dtype=torch.bfloat16)
+        for _ in range(2)
+    ]
+    q = torch.randn(2, 7, 3, 256, device="npu", dtype=torch.bfloat16)
+
+    def make_plan(tp_layout):
+        plan = NPUQSAMetadata.__new__(NPUQSAMetadata)
+        plan.paged = None
+        plan.prefill_layout = tp_layout
+        plan.visible = visible.int()
+        plan.prefill = []
+        plan.index_heads = 4
+        plan.short_blocks = None
+        plan._prepare_prefill(sizes, lengths, pages, (3, 1, 256))
+        return plan
+
+    full = make_plan(None)
+    rows = layout.attention_slice
+    expected = torch.stack(
+        [full.attend(peer, k, v, blocks, 256**-0.5)[rows] for peer in q]
+    )
+    packed = torch.nn.functional.pad(q[:, rows], (0, 0, 0, 0, 0, 1)).flatten(0, 1)
+    actual = make_plan(layout).attend(packed, k, v, blocks[rows], 256**-0.5)
+    actual = actual.view(2, 4, 3, 256)
+    torch.testing.assert_close(actual[:, :3], expected, atol=0.005, rtol=0.02)
+    assert not actual[:, 3].count_nonzero().item()
 
 
 if __name__ == "__main__":
