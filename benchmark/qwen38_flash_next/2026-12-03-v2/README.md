@@ -4,7 +4,7 @@ V2 沿用 12 月 2 日交接版的算子、数据集和官方测速客户端。�
 
 | 组件 | 本版对应的代码 |
 |---|---|
-| SGLang | [`c218ae4a78`](https://github.com/fishAndShrimp/sglang/commit/c218ae4a78a272397eb9feaef1b6a27bc256a4fb)，另加下文的一行双流补丁 |
+| SGLang | [`8bc23fc7e5`](https://github.com/fishAndShrimp/sglang/commit/8bc23fc7e59e8e9ee3065df2c5094b98e93c0536)，已包含 TP16 空 attention 组的双流修复 |
 | sgl-kernel-npu | [`2415c348f5`](https://github.com/sgl-project/sgl-kernel-npu/commit/2415c348f5b1dbbd603acc07a42e19c150e2175b)，A3、CANN 9.2.0，GBSA 支持 D256。已有这版可直接复用；首次安装见[上一级说明](../README.md)中的“获取、编译并安装配套算子”。 |
 
 ## 准备 V2 框架
@@ -19,12 +19,9 @@ cd sglang-repro
 以下命令都从交接仓根目录运行。把 V2 框架单独放在旁边的 `sglang-v2/`，这样脚本和数据集始终在当前目录，服务从旁边加载 V2。
 
 ```bash
-git fetch --depth 1 https://github.com/fishAndShrimp/sglang.git c218ae4a78a272397eb9feaef1b6a27bc256a4fb
-git worktree add ../sglang-v2 c218ae4a78a272397eb9feaef1b6a27bc256a4fb
-git -C ../sglang-v2 apply - < benchmark/qwen38_flash_next/2026-12-03-v2/empty-dp-shared-stream.patch
+git fetch --depth 1 https://github.com/fishAndShrimp/sglang.git 8bc23fc7e59e8e9ee3065df2c5094b98e93c0536
+git worktree add ../sglang-v2 8bc23fc7e59e8e9ee3065df2c5094b98e93c0536
 ```
-
-补丁只需应用一次。TP16 有两个 attention 组。例如预热只发一条请求时，另一个组可能拿到零行。补丁让空组跳过共享专家双流，避免等待一条没有启动的流。TP16 双流实测使用了这行修复。
 
 ## 启动服务
 
