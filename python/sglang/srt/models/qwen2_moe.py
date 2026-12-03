@@ -604,6 +604,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             is_npu()
             and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
             and forward_batch.forward_mode.is_cuda_graph()
+            and hidden_states.shape[0] > 0
         )
         enable_cuda_shared_overlap = (
             _is_cuda
