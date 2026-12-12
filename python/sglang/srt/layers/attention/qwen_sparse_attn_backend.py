@@ -77,6 +77,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_QSA_BATCH_DRAFT = envs.SGLANG_NPU_QSA_BATCH_DRAFT.get()
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 # FA3 page-table rows are padded to a multiple of this many slots. Any value
@@ -2836,8 +2837,13 @@ class QwenSparseMultiStepDraftBackend:
 
         num_padding = getattr(forward_batch, "num_padding", None)
         num_padding = num_padding if num_padding is not None else 0
-        # NPU refreshes each step's GBSA schedule after its page table is ready.
-        if not _is_npu and forward_batch.seq_lens.is_cuda and self.attn_backends:
+        # The NPU kernel takes two flat sets of output pointers. Other
+        # draft depths keep their existing per-step refresh.
+        # The CUDA kernel accepts a tuple for any number of draft steps.
+        if (
+            (not _is_npu and forward_batch.seq_lens.is_cuda)
+            or (_is_npu and _QSA_BATCH_DRAFT and len(self.attn_backends) == 2)
+        ) and self.attn_backends:
             from sglang.srt.layers.attention.qsa.graph_metadata import (
                 launch_draft_graph_metadata,
                 prepare_draft_graph_metadata,
@@ -2879,6 +2885,11 @@ class QwenSparseMultiStepDraftBackend:
                 )
                 for backend, m in zip(self.attn_backends, metadata):
                     backend.forward_metadata = m
+                    if _is_npu:
+                        m.npu_attention.per_query_gbsa_metadata.refresh_graph(
+                            m.indexer_metadata.sequence_lengths
+                        )
+                        m.indexer_metadata.npu_qsa.refresh_graph(m.indexer_metadata)
                 return
         for step, backend in enumerate(self.attn_backends):
             metadata = (

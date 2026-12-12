@@ -269,6 +269,93 @@ def _qsa_draft_graph_metadata_kernel(
             )
 
 
+# Flatten both steps' arguments for the NPU compiler. The page tile and
+# sequence offset match the single-step launch above.
+@triton.jit
+def _qsa_draft_graph_metadata_kernel_npu(
+    first_sequence_lengths,
+    first_row_req_pool,
+    first_compressed_lengths,
+    first_write_locs,
+    first_page_table,
+    first_logical_positions,
+    first_state_slots,
+    first_ring_locs,
+    first_prefix_lengths,
+    second_sequence_lengths,
+    second_row_req_pool,
+    second_compressed_lengths,
+    second_write_locs,
+    second_page_table,
+    second_logical_positions,
+    second_state_slots,
+    second_ring_locs,
+    second_prefix_lengths,
+    seq_lens,
+    req_pool,
+    req_to_token,
+    row_stride,
+    bs,
+    num_padding,
+    MAX_PAGES: tl.constexpr,
+    RATIO: tl.constexpr,
+    RING_SIZE: tl.constexpr,
+    FULL_PAGE: tl.constexpr,
+):
+    if tl.program_id(2) == 0:
+        _qsa_graph_row_metadata_kernel(
+            first_sequence_lengths,
+            first_row_req_pool,
+            first_compressed_lengths,
+            first_write_locs,
+            first_page_table,
+            first_logical_positions,
+            first_state_slots,
+            first_ring_locs,
+            req_to_token,
+            row_stride,
+            MAX_PAGES,
+            RATIO,
+            RING_SIZE,
+            FULL_PAGE,
+            128,
+            seq_lens,
+            req_pool,
+            first_prefix_lengths,
+            bs,
+            num_padding,
+            extend_len=0,
+            seq_offset=1,
+            MODE=0,
+        )
+    else:
+        _qsa_graph_row_metadata_kernel(
+            second_sequence_lengths,
+            second_row_req_pool,
+            second_compressed_lengths,
+            second_write_locs,
+            second_page_table,
+            second_logical_positions,
+            second_state_slots,
+            second_ring_locs,
+            req_to_token,
+            row_stride,
+            MAX_PAGES,
+            RATIO,
+            RING_SIZE,
+            FULL_PAGE,
+            128,
+            seq_lens,
+            req_pool,
+            second_prefix_lengths,
+            bs,
+            num_padding,
+            extend_len=0,
+            seq_offset=2,
+            MODE=0,
+        )
+
+
 def prepare_draft_graph_metadata(metadata, req_to_token, pool):
     buffers = tuple(
         (
@@ -298,6 +385,24 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
 def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_padding):
     buffers, req_to_token, row_stride, max_pages, ratio, ring, full_page = args
     if bs == 0:
+        return
+    if seq_lens.device.type == "npu":
+        assert len(buffers) == 2
+        _qsa_draft_graph_metadata_kernel_npu[(bs, triton.cdiv(max_pages, 128), 2)](
+            *buffers[0],
+            *buffers[1],
+            seq_lens,
+            req_pool_indices,
+            req_to_token,
+            row_stride,
+            bs,
+            max(0, min(int(num_padding or 0), bs)),
+            max_pages,
+            ratio,
+            ring,
+            full_page,
+            num_warps=1,
+        )
         return
     _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
         buffers,
