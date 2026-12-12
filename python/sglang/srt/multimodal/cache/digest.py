@@ -19,6 +19,7 @@ import torch
 from PIL import Image
 
 from sglang.kernels.selector import get_kernel
+from sglang.srt.environ import envs
 
 _DOMAIN = b"sglang-mm-structured-identity-v1"
 # Arbitrary; large enough that thread dispatch is a small share of the hash.
@@ -117,7 +118,13 @@ def _encode(value, gpu_digests) -> bytes:
                 .cpu()
                 .numpy()
             )
-            digest = _blake3(memoryview(raw))
+            # Bound parallelism only for large CPU tensor payloads. Small
+            # tensors retain the single-thread path in _blake3.
+            threads = envs.SGLANG_MM_TENSOR_HASH_THREADS.get()
+            if threads > 0 and raw.nbytes >= _PARALLEL_HASH_MIN_BYTES:
+                digest = blake3.blake3(memoryview(raw), max_threads=threads).digest()
+            else:
+                digest = _blake3(memoryview(raw))
         return _frame(
             b"tensor",
             str(value.dtype).encode(),
