@@ -2835,12 +2835,12 @@ class QwenSparseMultiStepDraftBackend:
 
         num_padding = getattr(forward_batch, "num_padding", None)
         num_padding = num_padding if num_padding is not None else 0
-        # The NPU kernel takes two flat sets of output pointers. Other
-        # draft depths keep their existing per-step refresh.
+        # The NPU kernel takes two flat sets of output pointers at a time.
+        # A final singleton uses only the first output set.
         # The CUDA kernel accepts a tuple for any number of draft steps.
         if (
             (not _is_npu and forward_batch.seq_lens.is_cuda)
-            or (_is_npu and _QSA_BATCH_DRAFT and len(self.attn_backends) == 2)
+            or (_is_npu and _QSA_BATCH_DRAFT)
         ) and self.attn_backends:
             from sglang.srt.layers.attention.qsa.graph_metadata import (
                 launch_draft_graph_metadata,
