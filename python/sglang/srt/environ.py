@@ -1089,6 +1089,7 @@ class Envs:
     # ===================================================================
     SGLANG_HICACHE_MEMCACHE_CONFIG_PATH = EnvStr(None)
     SGLANG_NPU_MEMCACHE_ENABLE_WARMUP = EnvBool(False)
+    SGLANG_NPU_HC_PREFILL_NORM = EnvBool(False)
     SGLANG_NPU_QSA_GBSA_PREFILL = EnvBool(False)
     # Zero preserves automatic thread selection for large tensor digests.
     SGLANG_MM_TENSOR_HASH_THREADS = EnvInt(0)

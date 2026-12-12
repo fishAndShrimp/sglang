@@ -1824,6 +1824,18 @@ class Qwen4ExpLayerExtensionMixin:
         self._ple_forward_batch = None
         self._ple_batch = None
         self._hc_norms = None
+        self._prefill_norm = None
+        self._prefill_norm_active = False
+        self._prefill_combine_norm = None
+        if _is_npu and envs.SGLANG_NPU_HC_PREFILL_NORM.get():
+            # Only the opt-in path needs the additional kernel package API.
+            from sgl_kernel_npu.operators.hyper_conn.hc_prefill_combine_norm import (
+                can_use_hc_prefill_combine_norm,
+                hc_prefill_combine_norm,
+            )
+
+            self._prefill_combine_norm = hc_prefill_combine_norm
+            self._can_combine_prefill = can_use_hc_prefill_combine_norm
 
         # The gated reads normalize the streams themselves, so these layers
         # have neither of the norms their base class builds.
@@ -1883,7 +1895,7 @@ class Qwen4ExpLayerExtensionMixin:
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
 
     @contextmanager
-    def hc_norms(self, prepared_norm, next_norm):
+    def hc_norms(self, prepared_norm, next_norm, mode):
         norms = _HCNorms(prepared_norm, next_norm)
         # A prepared norm can only follow its residual without row movement.
         self._hc_norms = (
@@ -1895,9 +1907,16 @@ class Qwen4ExpLayerExtensionMixin:
             and get_moe_a2a_backend().is_none()
             else None
         )
+        # Only target prefill has the long token rows used by this kernel.
+        # Keep the existing decode, draft and verify paths.
+        self._prefill_norm_active = (
+            self._prefill_combine_norm is not None and mode == ForwardMode.EXTEND
+        )
         try:
             yield norms
         finally:
+            self._prefill_norm_active = False
+            self._prefill_norm = None
             self._hc_norms = None
 
     def _widen_streams(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1922,6 +1941,25 @@ class Qwen4ExpLayerExtensionMixin:
         return self.attn_hyper_connection.mix(residual, prepared_norm=prepared_norm)
 
     def _attn_combine(self, hidden_states, residuals):
+        if self._prefill_norm_active and hidden_states.dtype == torch.bfloat16:
+            residual, normed, _ = residuals
+            gate = self.attn_hyper_connection.block_inject_weight.weight
+            # The combine kernel consumes the FP32 gate projection before
+            # the sigmoid. The next mix normalizes the rounded BF16 residual.
+            logits = torch.mm(normed, gate.T, out_dtype=torch.float32)
+            norm = self.mlp_hyper_connection.hc_norm
+            if self._can_combine_prefill(
+                residual, hidden_states, logits, norm.weight, self.hc_count
+            ):
+                self._prefill_norm = self._prefill_combine_norm(
+                    residual,
+                    hidden_states,
+                    logits,
+                    norm.weight,
+                    norm.variance_epsilon,
+                    self.hc_count,
+                )
+                return self._prefill_norm[0]
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.ffn_input = (
@@ -1933,6 +1971,12 @@ class Qwen4ExpLayerExtensionMixin:
 
     def _ffn_mix(self, residual):
         prepared_norm = self._hc_norms.ffn_input if self._hc_norms is not None else None
+        if self._prefill_norm is not None:
+            combined, normalized = self._prefill_norm
+            self._prefill_norm = None
+            # A gather or scatter changes row ownership across TP ranks.
+            if combined is residual:
+                prepared_norm = normalized
         return self.mlp_hyper_connection.mix(residual, prepared_norm=prepared_norm)
 
     def _ffn_combine(self, hidden_states, residuals):
@@ -2447,7 +2491,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     next_norm = self.hyper_connection_mixer.hc_norm
                 with (
                     get_global_expert_distribution_recorder().with_current_layer(i),
-                    layer.hc_norms(prepared_norm, next_norm) as norms,
+                    layer.hc_norms(
+                        prepared_norm, next_norm, forward_batch.forward_mode
+                    ) as norms,
                 ):
                     hidden_states = layer(
                         positions=positions,
