@@ -12,6 +12,7 @@ from sgl_kernel_npu.operators import attention
 from sgl_kernel_npu.operators.indexer import lightning_indexer_v2
 from sgl_kernel_npu.operators.norm import can_use_qsa_rmsnorm_mrope, qsa_rmsnorm_mrope
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.qsa.metadata import compressed_decode_view
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -520,12 +521,16 @@ class NPUQSAAttentionMetadata:
         """Group long cached prefixes for GBSA and keep short prefixes on FIA."""
         lengths = indexer_metadata.prefill_sequence_lengths_cpu
         live = (i for i, size in enumerate(sizes) if size)
-        # Follow vLLM: choose by the cached prefix before this prefill chunk.
-        for long_prefix, group in groupby(
-            live, lambda i: lengths[i] - sizes[i] >= _GBSA_PREFILL_MIN_PREFIX_TOKENS
+        # Single-request runs can opt into GBSA even for an empty prefix.
+        # Otherwise keep the cached-prefix split used by the regular path.
+        use_gbsa = envs.SGLANG_NPU_QSA_GBSA_PREFILL.get()
+        for grouped, group in groupby(
+            live,
+            lambda i: use_gbsa
+            or lengths[i] - sizes[i] >= _GBSA_PREFILL_MIN_PREFIX_TOKENS,
         ):
             group = list(group)
-            if long_prefix:
+            if grouped:
                 rows = slice(ends[group[0]], ends[group[-1] + 1])
                 req = torch.tensor(group, device=pages.device)
                 cu_q = torch.tensor(
