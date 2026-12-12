@@ -21,6 +21,7 @@ def supports_causal_media_architectures(
         "KimiK3ForConditionalGeneration",
         "PixtralForConditionalGeneration",
         "Qwen2_5_VLForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
     ) and (
         processor_models is None
         or any(model.__name__ == architecture for model in processor_models)

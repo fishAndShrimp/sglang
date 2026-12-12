@@ -215,7 +215,10 @@ async def preprocess_video(
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
-    causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
+    causal_media_prefix_models = (
+        Qwen2_5_VLForConditionalGeneration,
+        Qwen4ExpForConditionalGeneration,
+    )
     # Qwen2.5-VL computes positions in input order. A later video can fence
     # its own suffix without invalidating earlier image and text positions.
     causal_media_prefix_modalities = (Modality.IMAGE, Modality.VIDEO)
@@ -976,7 +979,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions.clone(),
             mrope_position_delta=mrope_position_delta.clone(),
-            causal_media_prefix=self.model_type == "qwen2_5_vl",
+            causal_media_prefix=self.model_type in ("qwen2_5_vl", "qwen4_exp"),
         )
 
     def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
@@ -984,6 +987,14 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         derived_positions = output.causal_media_prefix
         super().finalize_cache_identities(output)
         output.causal_media_prefix &= derived_positions
+        # Only Qwen2.5-VL opts in to video prefixes. Keep the entire
+        # namespace isolated for Qwen4-Exp when a non-image item is present.
+        if output.causal_media_prefix and tuple(self.hf_config.architectures) == (
+            Qwen4ExpForConditionalGeneration.__name__,
+        ):
+            output.causal_media_prefix &= all(
+                item.modality is Modality.IMAGE for item in output.mm_items
+            )
 
     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
         # Non-string input (list of ints) is already in the pre-tokenized shape
@@ -1176,7 +1187,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         mrope_result = self._get_precomputed_mrope_from_output(ret)
         has_causal_media_positions = (
-            self.model_type == "qwen2_5_vl"
+            (
+                self.model_type == "qwen2_5_vl"
+                or (self.model_type == "qwen4_exp" and not request_obj.video_data)
+            )
             and mrope_result is None
             and not request_obj.audio_data
             and not any(

@@ -34,7 +34,8 @@ cmd=(python -m sglang.launch_server
   --context-length 65536 --chunked-prefill-size 8192 --max-prefill-tokens 32768
   --max-running-requests 32 --mem-fraction-static 0.8
   --cuda-graph-max-bs-decode 16 --cuda-graph-bs-decode 1 2 4 6 8 10 12 14 16
-  --disable-radix-cache --random-seed "${RANDOM_SEED:-0}"
+  --mamba-radix-cache-strategy extra_buffer
+  --random-seed "${RANDOM_SEED:-0}"
   --ple-offload-embedding --ple-offload-backend pinned
   --enable-prefill-delayer --prefill-delayer-max-delay-passes 4
   --enable-multimodal --mm-attention-backend ascend_attn --no-mm-enable-dp-encoder

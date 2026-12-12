@@ -100,6 +100,7 @@ class TestMediaPrefixIdentity(CustomTestCase):
 
             for candidate in (
                 arch,
+                "Qwen4ExpForConditionalGeneration",
                 "PixtralForConditionalGeneration",
                 "KimiK3ForConditionalGeneration",
             ):
@@ -161,7 +162,11 @@ class TestMediaPrefixIdentity(CustomTestCase):
             cases.append((processor_type, [architecture], True))
             for model in processor_type.models:
                 if model.__name__ != architecture:
-                    cases.append((processor_type, [model.__name__], False))
+                    is_qwen4 = (
+                        processor_type is QwenVLImageProcessor
+                        and model.__name__ == "Qwen4ExpForConditionalGeneration"
+                    )
+                    cases.append((processor_type, [model.__name__], is_qwen4))
             for architectures in (
                 None,
                 [],
@@ -200,6 +205,7 @@ class TestMediaPrefixIdentity(CustomTestCase):
                     modality is Modality.IMAGE
                     or (
                         processor_type is QwenVLImageProcessor
+                        and architectures == ["Qwen2_5_VLForConditionalGeneration"]
                         and modality is Modality.VIDEO
                     )
                 )
