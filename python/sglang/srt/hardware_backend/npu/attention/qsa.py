@@ -649,8 +649,9 @@ class NPUQSAAttentionMetadata:
         use_gbsa = envs.SGLANG_NPU_QSA_GBSA_PREFILL.get()
         for grouped, group in groupby(
             live,
-            lambda i: use_gbsa
-            or lengths[i] - sizes[i] >= _GBSA_PREFILL_MIN_PREFIX_TOKENS,
+            lambda i: (
+                use_gbsa or lengths[i] - sizes[i] >= _GBSA_PREFILL_MIN_PREFIX_TOKENS
+            ),
         ):
             group = list(group)
             if grouped:
