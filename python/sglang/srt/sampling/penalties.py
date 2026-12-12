@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tu
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import (
     async_h2d_tensor,
     get_compiler_backend,
@@ -46,6 +47,22 @@ _FREQUENCY = 1
 _PRESENCE = 2
 _REPETITION = 4
 _MIN_NEW_TOKENS = 8
+_CHAIN_VERIFY_PENALTY = envs.SGLANG_NPU_CHAIN_VERIFY_PENALTY.get()
+
+
+@functools.lru_cache(maxsize=16)
+def _chain_pairs(width: int, device: torch.device):
+    """Source/destination nodes for every non-root ancestor contribution."""
+    pairs = [
+        (destination, source)
+        for destination in range(1, width)
+        for source in range(1, destination + 1)
+    ]
+    destinations, sources = zip(*pairs) if pairs else ((), ())
+    return (
+        torch.tensor(destinations, dtype=torch.int64, device=device),
+        torch.tensor(sources, dtype=torch.int64, device=device),
+    )
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
@@ -499,6 +516,11 @@ class PenaltyRows:
         tables: PenaltyTables,
         params: _PenaltyParams,
     ) -> None:
+        # Top-1 drafts form a chain. Row i sees tokens 1..i, so we can
+        # scatter their contributions without walking parent links.
+        if _is_npu and _CHAIN_VERIFY_PENALTY and verify_rows.is_chain:
+            self._apply_verify_chain(logits, verify_rows, tables, params)
+            return
         vocab_size = self.pool.vocab_size
         num_requests = self.penalty_indices.numel()
         width = verify_rows.width
@@ -529,6 +551,61 @@ class PenaltyRows:
             )
             row_lens += counted
             node = torch.where(parent >= 0, parent, node)
+
+        additive, scaling = _compute_logit_penalties(
+            row_counts,
+            row_lens,
+            *(
+                None if values is None else values.repeat_interleave(width, dim=0)
+                for values in params
+            ),
+        )
+        row_indices = (
+            self.rows[:, None] * width + torch.arange(width, device=device)
+        ).view(-1)
+        penalized = logits[row_indices]
+        if additive is not None:
+            penalized.add_(additive)
+        if scaling is not None:
+            apply_scaling_penalties(penalized, scaling)
+        logits[row_indices] = penalized
+
+    def _apply_verify_chain(
+        self,
+        logits: torch.Tensor,
+        verify_rows: VerifyRows,
+        tables: PenaltyTables,
+        params: _PenaltyParams,
+    ) -> None:
+        vocab_size = self.pool.vocab_size
+        num_requests = self.penalty_indices.numel()
+        width = verify_rows.width
+        device = logits.device
+        tokens = verify_rows.draft_tokens[self.rows].long()
+        in_vocab = (tokens >= 0) & (tokens < vocab_size)
+        tokens = tokens.clamp(0, vocab_size - 1)
+
+        row_counts = tables.counts[self.penalty_indices].repeat_interleave(width, dim=0)
+        row_lens = tables.lens[self.penalty_indices].repeat_interleave(width)
+        destinations, sources = _chain_pairs(width, device)
+        # A repeated token contributes once for every ancestor position.
+        counted = in_vocab[:, sources]
+        update_rows = (
+            torch.arange(num_requests, device=device)[:, None] * width + destinations
+        ).view(-1)
+        row_counts.index_put_(
+            (update_rows, tokens[:, sources].reshape(-1)),
+            counted.to(torch.int32).reshape(-1),
+            accumulate=True,
+        )
+        length_deltas = torch.cat(
+            (
+                torch.zeros((num_requests, 1), dtype=torch.int32, device=device),
+                in_vocab[:, 1:].to(torch.int32).cumsum(dim=1),
+            ),
+            dim=1,
+        )
+        row_lens += length_deltas.view(-1)
 
         additive, scaling = _compute_logit_penalties(
             row_counts,
