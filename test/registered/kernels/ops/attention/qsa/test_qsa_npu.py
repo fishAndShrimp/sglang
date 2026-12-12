@@ -166,6 +166,72 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("depth", [1, 2, 3, 6])
+def test_qsa_draft_pairs_match_individual_steps(depth):
+    from sglang.srt.layers.attention.qsa.graph_metadata import (
+        launch_draft_graph_metadata,
+        launch_graph_metadata,
+        prepare_draft_graph_metadata,
+    )
+
+    # Two live requests cross different compression and page boundaries,
+    # followed by a padded request. Odd depths leave a single-step tail.
+    lengths = torch.tensor([127, 254, 0], dtype=torch.int32, device="npu")
+    requests = lengths.new_tensor([2, 1, 0])
+    table = torch.arange(3 * 384, dtype=torch.int32, device="npu").view(3, 384)
+    pool = SimpleNamespace(
+        qsa_compress_ratio=4,
+        qsa_compressed_page_size=32,
+        qsa_ring_size=qsa_pending_ring_size(4, 8),
+    )
+
+    def allocate():
+        def rows(*shape):
+            return lengths.new_full((3, *shape), -1)
+
+        indexer = SimpleNamespace(
+            compress_ratio=4,
+            graph_compressed_page_table=rows(3),
+            graph_compressed_lengths=rows(),
+            graph_write_locs=rows(),
+            graph_prefix_lengths=rows(),
+            decode_logical_positions=rows(),
+            pending_ring_slots=rows(),
+            graph_ring_group_locs=rows(4),
+        )
+        return SimpleNamespace(
+            indexer_metadata=indexer,
+            sequence_lengths=rows(),
+            row_req_pool_indices=rows(),
+        )
+
+    expected = [allocate() for _ in range(depth)]
+    actual = [allocate() for _ in range(depth)]
+    args = prepare_draft_graph_metadata(actual, table, pool)
+    for offset in (0, 1):
+        lengths[:2].add_(offset)
+        launch_draft_graph_metadata(args, lengths, requests, bs=3, num_padding=1)
+        for step, item in enumerate(expected, start=1):
+            launch_graph_metadata(
+                mode=0,
+                bs=3,
+                num_rows=3,
+                seq_lens=lengths,
+                req_pool_indices=requests,
+                extend_lens=None,
+                extend_len=0,
+                num_padding=1,
+                metadata=item,
+                req_to_token=table,
+                pool=pool,
+                seq_offset=step,
+            )
+        reference = prepare_draft_graph_metadata(expected, table, pool)
+        for got, want in zip(args[0], reference[0]):
+            for tensor, expected_tensor in zip(got, want):
+                torch.testing.assert_close(tensor, expected_tensor)
+
+
 def test_qsa_verify_ring_preserves_previous_key():
     from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
     from sglang.srt.layers.attention.qsa.metadata import build_group_ring_slots
