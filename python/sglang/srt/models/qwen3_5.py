@@ -1022,6 +1022,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         use_fused_contiguous_unpack = (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
+        ) or (
+            _is_npu
+            # The short-row NPU kernel masks the six local value lanes.
+            and self.num_k_heads == 2 * self.attn_tp_size
+            and self.num_v_heads == 6 * self.attn_tp_size
+            and self.head_k_dim == self.head_v_dim == 128
+            # Verify has the same contiguous QKVZ and BA row layout as prefill.
+            and forward_batch.forward_mode.is_target_verify()
+            and 0 < projected_states_qkvz.shape[0] <= 16
+            and projected_states_qkvz.is_contiguous()
+            and projected_states_ba.is_contiguous()
         )
         if use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
