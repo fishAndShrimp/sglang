@@ -237,8 +237,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         else:
             if forward_metadata.has_mamba_track_mask:
                 mixed_qkv_to_track = mixed_qkv[forward_metadata.track_conv_indices]
-                conv_states[forward_metadata.conv_states_mask_indices] = (
-                    mixed_qkv_to_track
+                conv_states.index_copy_(
+                    0,
+                    forward_metadata.conv_states_mask_indices,
+                    mixed_qkv_to_track,
                 )
             kernel_size = layer.conv_weights.shape[-1]
             conv_states_for_prefill = conv_states[
@@ -320,7 +322,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
                 )
-                ssm_states[cache_indices] = last_recurrent_state
+                ssm_states.index_copy_(0, cache_indices, last_recurrent_state)
             if h is not None:
                 self._track_mamba_state_extend(
                     forward_batch, h, ssm_states, forward_metadata
