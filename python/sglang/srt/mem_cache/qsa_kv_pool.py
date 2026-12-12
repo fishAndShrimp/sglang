@@ -285,7 +285,11 @@ class QSATokenToKVPool(HybridLinearKVPool):
             raise ValueError(
                 f"QSA RoPE positions must be [tokens] or [3, tokens], got {positions.shape}"
             )
-        self.qsa_rope_position_buffer[loc.long()] = positions.transpose(0, 1)
+        # Indexed assignment uses IndexPut, which can fault on NPU during
+        # graph capture. Each live ring slot receives one position column.
+        self.qsa_rope_position_buffer.index_copy_(
+            0, loc.long(), positions.transpose(0, 1)
+        )
 
     def get_qsa_rope_position_buffer(self, loc: torch.Tensor) -> torch.Tensor:
         return self.qsa_rope_position_buffer[loc.long()]
