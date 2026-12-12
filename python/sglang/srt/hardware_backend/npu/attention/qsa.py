@@ -8,6 +8,8 @@ from functools import lru_cache
 from itertools import accumulate, groupby
 
 import torch
+import triton
+import triton.language as tl
 from sgl_kernel_npu.operators import attention
 from sgl_kernel_npu.operators.indexer import lightning_indexer_v2
 from sgl_kernel_npu.operators.norm import can_use_qsa_rmsnorm_mrope, qsa_rmsnorm_mrope
@@ -20,6 +22,8 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.common import round_up
+
+_QSA_FULL_REFRESH_FUSED = envs.SGLANG_NPU_QSA_FUSED_VERIFY_REFRESH.get()
 
 # Path selection (token counts).
 _ROPE_LOOKUP_MAX_ROWS = 128
@@ -54,6 +58,94 @@ def _qsa_ops():
     from sgl_kernel_npu._third_party.sgl_ops_transformer import ops
 
     return ops
+
+
+@triton.jit
+def _qsa_full_refresh_derived_kernel(
+    lengths,
+    seqused,
+    counts,
+    source_pages,
+    indexer_pages,
+    blocks,
+    residual,
+    valid,
+    source_page_stride,
+    counts_stride,
+    num_requests,
+    max_pages,
+    width,
+    RATIO: tl.constexpr,
+    TOPK: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    PAGE_BLOCKS: tl.constexpr,
+):
+    # One program per query and 128 pages or ranks. The last query
+    # owns the request page table. Each query has its own visibility.
+    row = tl.program_id(0)
+    partition = tl.program_id(1)
+    length = tl.load(lengths + row)
+    offsets = tl.arange(0, 128)
+    if partition == 0:
+        tl.store(seqused + row, tl.maximum(length, 1))
+        count = tl.minimum(length // RATIO, TOPK)
+        for head in tl.static_range(KV_HEADS):
+            tl.store(counts + head * counts_stride + row, count)
+        is_last = row % width == width - 1
+        tl.store(blocks + row // width, tl.maximum(length // RATIO, 1), mask=is_last)
+        tl.store(residual + row // width, length % RATIO, mask=is_last)
+    if partition < PAGE_BLOCKS:
+        request = row // width
+        page_offsets = partition * 128 + offsets
+        mask = (
+            (page_offsets < max_pages)
+            & (row % width == width - 1)
+            & (request < num_requests)
+        )
+        page = tl.load(
+            source_pages + request * source_page_stride + page_offsets,
+            mask=mask,
+            other=0,
+        )
+        tl.store(
+            indexer_pages + request * max_pages + page_offsets,
+            tl.where(length >= RATIO, page, 0),
+            mask=mask,
+        )
+    else:
+        rank = (partition - PAGE_BLOCKS) * 128 + offsets
+        tl.store(
+            valid + row * TOPK + rank,
+            rank < length // RATIO,
+            mask=rank < TOPK,
+        )
+
+
+def _refresh_graph_fused(paged, indexer, source_pages, lengths, width):
+    page_blocks = triton.cdiv(source_pages.size(1), 128)
+    rank_blocks = triton.cdiv(indexer.profile.block_topk, 128)
+    _qsa_full_refresh_derived_kernel[(lengths.numel(), page_blocks + rank_blocks)](
+        lengths,
+        paged.options["seqused_kv"],
+        paged.counts,
+        source_pages,
+        indexer.pages,
+        indexer.blocks,
+        indexer.residual,
+        indexer.valid,
+        source_pages.stride(0),
+        paged.counts.stride(0),
+        source_pages.size(0),
+        source_pages.size(1),
+        width,
+        RATIO=indexer.profile.compress_ratio,
+        TOPK=indexer.profile.block_topk,
+        KV_HEADS=paged.counts.size(0),
+        PAGE_BLOCKS=page_blocks,
+        num_warps=1,
+    )
+    paged.schedule.copy_(paged.build())
+    indexer.refresh_schedule(source_pages.size(0))
 
 
 def norm_rope(tensor, positions, norm, rotary):
@@ -266,13 +358,17 @@ class LightningIndexerMetadata:
         self.blocks.copy_((lengths // ratio).clamp_min(_INDEXER_MIN_BLOCK_COUNT))
         self.residual.copy_(lengths % ratio)
         self.valid.copy_(self.ranks < (visible // ratio)[:, None])
+        self.refresh_schedule(pages.size(0))
+
+    def refresh_schedule(self, batch_size):
+        """Update the indexer plan without replacing a graph-captured tensor."""
         if is_npu_arch35():
             meta = _qsa_ops().lightning_indexer_metadata(
                 self.profile.n_heads,
                 self.profile.kv_heads,
                 self.profile.head_dim,
                 self.profile.block_topk,
-                batch_size=pages.size(0),
+                batch_size=batch_size,
                 **self.options,
             )
             if self.meta is None:
@@ -401,6 +497,17 @@ def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
         attention_plan.prepare_prefill(
             indexer_metadata, sizes, ends, pages, heads, profile
         )
+    selection.fused_full_refresh = (
+        _QSA_FULL_REFRESH_FUSED
+        # Verify graphs allocate one indexer page table per request.
+        and indexer_metadata.is_cuda_graph
+        and mode.is_target_verify()
+        and selection.indexer is not None
+        # Enable the fused update only for the validated QSA layout.
+        and profile.compress_ratio == 4
+        and profile.block_topk == 512
+        and is_npu_arch35()
+    )
     return selection, attention_plan
 
 
@@ -418,6 +525,7 @@ class NPUQSAIndexerMetadata:
                 and spec_info.draft_token_num <= _MAX_TESTED_DIRECT_VERIFY_TOKENS
             )
         )
+        self.fused_full_refresh = False
         self.indexer = None
         self.short_blocks = None
         self.width = 1
@@ -469,6 +577,21 @@ class NPUQSAIndexerMetadata:
                 query_rows=rows,
                 short_blocks=self.short_blocks,
             )
+
+    def refresh_with_attention(self, indexer_metadata, paged):
+        lengths = indexer_metadata.sequence_lengths
+        if self.fused_full_refresh:
+            last = slice(self.width - 1, None, self.width)
+            _refresh_graph_fused(
+                paged,
+                self.indexer,
+                indexer_metadata.graph_compressed_page_table[last],
+                lengths,
+                self.width,
+            )
+            return
+        paged.refresh_graph(lengths)
+        self.refresh_graph(indexer_metadata)
 
     def refresh_graph(self, indexer_metadata):
         """Refresh the indexer unless this draft step reuses its block IDs."""

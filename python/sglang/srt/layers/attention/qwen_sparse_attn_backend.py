@@ -1358,10 +1358,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             # [NPU QSA block path] Replay fallback updated the page table and lengths.
             # Use them to refresh GBSA and indexer inputs.
             indexer = metadata.indexer_metadata
-            metadata.npu_attention.per_query_gbsa_metadata.refresh_graph(
-                indexer.sequence_lengths
+            indexer.npu_qsa.refresh_with_attention(
+                indexer, metadata.npu_attention.per_query_gbsa_metadata
             )
-            indexer.npu_qsa.refresh_graph(indexer)
         self.forward_metadata = metadata
 
     def _can_replay_with_gpu_kernels(self, metadata, seq_lens) -> bool:
@@ -1460,10 +1459,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         if _is_npu and indexer.npu_qsa is not None:
             # [NPU QSA block path] Device fast path updated the page table and lengths.
             # Use them to refresh GBSA and indexer inputs.
-            metadata.npu_attention.per_query_gbsa_metadata.refresh_graph(
-                indexer.sequence_lengths
+            indexer.npu_qsa.refresh_with_attention(
+                indexer, metadata.npu_attention.per_query_gbsa_metadata
             )
-            indexer.npu_qsa.refresh_graph(indexer)
 
     def _update_qsa_cuda_graph_metadata(
         self, metadata: QSAIndexerMetadata, req_pool_indices: torch.Tensor
