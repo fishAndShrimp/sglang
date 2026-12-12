@@ -82,6 +82,35 @@ def _adjust(batch, verify_input, logits_output, host_tree=None):
 
 
 class TestVerifyPenaltyPaths(CustomTestCase):
+    def test_chain_counts_match_tree_walk(self):
+        from sglang.srt.sampling import penalties
+
+        for width in (2, 3, 4, 6, 8):
+            with self.subTest(width=width):
+                # Column zero is already in history. Repeat a token and
+                # include both negative and oversized IDs in the chain.
+                tokens = torch.tensor(
+                    [
+                        [7, 3, 3, 7, -1, 5, VOCAB_SIZE, 3],
+                        [2, 2, 9, VOCAB_SIZE, 1, -1, 9, 9],
+                    ]
+                )[:, :width]
+                children = torch.arange(1, width + 1).repeat(2, 1)
+                children[:, -1] = -1
+                tree = _tree_input(tokens, children, torch.full_like(children, -1))
+                chain = VerifyRows.tree(tree, full_mask=False, is_chain=True)
+                step = _step(2)
+                actual = torch.zeros(2 * width, VOCAB_SIZE)
+                expected = torch.zeros_like(actual)
+                step.apply_verify(expected, VerifyRows.tree(tree, full_mask=False))
+                with (
+                    patch.object(penalties, "_is_npu", True),
+                    patch.object(penalties, "_CHAIN_VERIFY_PENALTY", True),
+                ):
+                    step.apply_verify(actual, chain)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                torch.testing.assert_close(actual[::width], torch.zeros(2, VOCAB_SIZE))
+
     def test_adjust_feeds_the_draft_tree(self):
         # Root 0 has children 1 and 2; node 3 is a child of 1.
         verify_input = _tree_input(
