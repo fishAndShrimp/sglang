@@ -94,6 +94,7 @@ def _make_backend():
     backend = object.__new__(AscendGDNAttnBackend)
     backend.forward_metadata = None
     backend.graph_mode = False
+    backend._verify_graph_lengths = {}
     backend.conv_states_shape = torch.Size((2, 4, 24))
     backend.kernel_dispatcher = MagicMock()
     backend.num_accept_tokens = None
@@ -167,6 +168,23 @@ class TestPrepareGdnInputs(CustomTestCase):
     def setUp(self):
         self.backend = _make_backend()
         self.backend.forward_metadata = _make_metadata()
+
+    def test_verify_lengths_per_graph_shape(self):
+        indices = torch.arange(2, dtype=torch.int32)
+        accepted, width = self.backend._graph_lengths(indices, 2, 4)
+        self.assertEqual(accepted.tolist(), [1, 1])
+        self.assertEqual(width.tolist(), [4, 4])
+        self.assertEqual(width.dtype, torch.int32)
+
+        # Capture other shapes, then return to the same graph with new slots.
+        _, other = self.backend._graph_lengths(indices, 2, 8)
+        _, short = self.backend._graph_lengths(indices[:1], 1, 4)
+        self.assertEqual(other.tolist(), [8, 8])
+        self.assertEqual(short.tolist(), [4])
+        reused = self.backend._graph_lengths(indices + 3, 2, 4)
+        self.assertIs(reused[0], accepted)
+        self.assertIs(reused[1], width)
+        self.assertEqual(width.tolist(), [4, 4])
 
     def test_target_verify(self):
         # TARGET_VERIFY also reports is_prefill(), so actual_seq_lengths ends up

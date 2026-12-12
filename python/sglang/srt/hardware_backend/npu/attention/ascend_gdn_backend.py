@@ -36,10 +36,25 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape[-2],
             )
         )
+        # Captured graph arguments must outlive subsequent captures and replays.
+        self._verify_graph_lengths = {}
         backends = bound_linear_attn_backends()
         self.kernel_dispatcher = GDNKernelDispatcher(
             backends.decode, backends.prefill, backends.verify
         )
+
+    def _graph_lengths(self, indices: torch.Tensor, batch_size: int, width: int):
+        # The convolution consumes the full draft width. Recurrent state starts
+        # from one accepted token and reads the same full window in every layer.
+        key = (indices.device, batch_size, width)
+        if key not in self._verify_graph_lengths:
+            self._verify_graph_lengths[key] = (
+                torch.ones(batch_size, dtype=torch.int32, device=indices.device),
+                torch.full(
+                    (batch_size,), width, dtype=torch.int32, device=indices.device
+                ),
+            )
+        return self._verify_graph_lengths[key]
 
     def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
         if self.forward_metadata.has_mamba_track_mask:
@@ -94,6 +109,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = True
+        if forward_batch.forward_mode.is_target_verify():
+            indices = self.forward_metadata.mamba_cache_indices
+            self._graph_lengths(
+                indices, indices.shape[0], forward_batch.spec_info.draft_token_num
+            )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         if forward_batch.forward_mode.is_draft_extend_v2():
@@ -196,14 +216,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             intermediate_conv_window_cache = (
                 mamba_cache_params.intermediate_conv_window[0]
             )
-            has_initial_states = torch.ones(
-                seq_len // forward_batch.spec_info.draft_token_num,
-                dtype=torch.bool,
-                device=forward_batch.input_ids.device,
-            )
-        else:
-            has_initial_states = forward_batch.extend_prefix_lens > 0
-        if is_target_verify:
             num_token_padding = mixed_qkv.shape[0]
             if (
                 not self.graph_mode
@@ -216,12 +228,17 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
 
             batch_size = cache_indices.shape[0]
             draft_token_num = forward_batch.spec_info.draft_token_num
-            num_accepted_tokens = torch.full(
-                (batch_size,),
-                draft_token_num,
-                dtype=torch.int32,
-                device=mixed_qkv.device,
-            )
+            if self.graph_mode:
+                _, num_accepted_tokens = self._graph_lengths(
+                    cache_indices, batch_size, draft_token_num
+                )
+            else:
+                num_accepted_tokens = torch.full(
+                    (batch_size,),
+                    draft_token_num,
+                    dtype=torch.int32,
+                    device=mixed_qkv.device,
+                )
             mixed_qkv = causal_conv1d(
                 mixed_qkv,
                 self._get_conv_weights_t(layer),
@@ -253,7 +270,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 bias=layer.bias,
                 query_start_loc=query_start_loc,
                 cache_indices=cache_indices,
-                has_initial_state=has_initial_states,
+                has_initial_state=forward_batch.extend_prefix_lens > 0,
                 activation_mode=1,
                 pad_slot_id=-1,
                 run_mode=0,
@@ -393,11 +410,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             )
 
         if self.graph_mode:
-            num_accept_tokens = torch.full(
-                [batch_size], 1, dtype=torch.int32, device=cache_indices.device
-            )
-            actual_seq_lengths = torch.full(
-                [batch_size], seq_len, dtype=torch.int32, device=cache_indices.device
+            num_accept_tokens, actual_seq_lengths = self._graph_lengths(
+                cache_indices, batch_size, seq_len
             )
             ssm_state_indices = self.forward_metadata.mamba_cache_indices_gdn
         else:
