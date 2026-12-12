@@ -150,11 +150,22 @@ class GatedResidual(nn.Module):
                 bias=False,
                 dtype=config.params_dtype,
             )
+            # The NPU mix projects FP32 activations with up.float(). Keep the
+            # parameter in that format to avoid casting it on every graph replay.
+            # This trades additional weight storage for reduced decode traffic.
+            use_fp32_up = (
+                _is_npu
+                and envs.SGLANG_NPU_HC_FP32_UP.get()
+                # Only the BF16 four-branch kernel accepts this weight layout.
+                and config.params_dtype == torch.bfloat16
+                and (self.hc_count, self.hidden_size, config.hc_lowrank)
+                == (4, 2560, 320)
+            )
             self.input_mix_weight_up = nn.Linear(
                 self.config.hc_lowrank,
                 self.hc_count * self.hidden_size,
                 bias=False,
-                dtype=config.params_dtype,
+                dtype=torch.float32 if use_fp32_up else config.params_dtype,
             )
             lowrank = self.config.hc_lowrank
             self._jit_mix_ok = (
