@@ -69,6 +69,43 @@ class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
             ):
                 self.assertEqual(runner.can_run_graph(forward_batch), expected)
 
+    def test_qwen_target_mm_and_prefix_allowed_on_npu(self):
+        """Qwen target BCG has static MM embeds and QSA prefix refresh hooks."""
+        runner = self._make_prefill_runner(Backend.BREAKABLE)
+        runner._qwen_bcg_hc_sidechannel = True
+        forward_batch = self._make_multimodal_forward_batch()
+        forward_batch.extend_prefix_lens_cpu = [1]
+        forward_batch.input_embeds = object()
+        target = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner"
+        with (
+            patch(f"{target}.is_cuda", return_value=False),
+            patch(f"{target}.is_mlu", return_value=False),
+            patch(f"{target}.is_npu", return_value=True),
+        ):
+            self.assertTrue(runner.can_run_graph(forward_batch))
+
+    def test_qwen_mtp_draft_mm_stays_eager(self):
+        """MTP draft hidden padding is not token-aligned for MM prefill."""
+        runner = self._make_prefill_runner(Backend.BREAKABLE)
+        runner._qwen_bcg_mtp_draft = True
+        forward_batch = self._make_multimodal_forward_batch()
+        target = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner"
+        with (
+            patch(f"{target}.is_cuda", return_value=False),
+            patch(f"{target}.is_mlu", return_value=False),
+            patch(f"{target}.is_npu", return_value=True),
+        ):
+            self.assertFalse(runner.can_run_graph(forward_batch))
+
+    def test_non_qwen_mm_input_embeds_stay_eager(self):
+        """Other models retain the conservative input_embeds fallback."""
+        runner = self._make_prefill_runner(Backend.BREAKABLE)
+        forward_batch = self._make_multimodal_forward_batch()
+        forward_batch.input_embeds = object()
+        target = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner.is_cuda"
+        with patch(target, return_value=True):
+            self.assertFalse(runner.can_run_graph(forward_batch))
+
 
 if __name__ == "__main__":
     unittest.main()

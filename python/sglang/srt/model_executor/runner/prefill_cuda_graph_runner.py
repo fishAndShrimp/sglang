@@ -1580,8 +1580,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             batch_size, num_tokens, prefix_lens, contains_mm_inputs
         ):
             return False
+        # Only the NPU target has token-aligned composed embeddings and QSA
+        # prefix refresh. Padded MTP draft inputs must stay eager.
+        qwen_npu_target = self._qwen_bcg_hc_sidechannel and is_npu()
         if contains_mm_inputs and (
-            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
+            self._qwen_bcg_mtp_draft or (self._qwen_bcg_hc_sidechannel and not is_npu())
         ):
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
@@ -1603,7 +1606,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if is_mixed and getattr(self, "prefer_eager_mixed_prefill", False):
             return False
-        if input_embeds is not None:
+        if input_embeds is not None and not qwen_npu_target:
             return False
         if replace_embeds is not None:
             return False
@@ -1617,7 +1620,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             and not (is_cuda() or is_mlu())
             and prefix_lens is not None
             and any(prefix_lens)
-            and not self._attn_backend_is_dsa
+            and not (self._attn_backend_is_dsa or qwen_npu_target)
         ):
             return False
         # FullCG's chunked-prefix topology covers a bounded prefix. Its capture
