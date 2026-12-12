@@ -256,7 +256,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 mixed_qkv_to_track = mixed_qkv[forward_metadata.track_conv_indices]
                 conv_states.index_copy_(
                     0,
-                    forward_metadata.conv_states_mask_indices,
+                    forward_metadata.conv_states_mask_indices.long(),
                     mixed_qkv_to_track,
                 )
             kernel_size = layer.conv_weights.shape[-1]
@@ -339,7 +339,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
                 )
-                ssm_states.index_copy_(0, cache_indices, last_recurrent_state)
+                # The convolution accepts int32 slots, while index_copy_ expects
+                # a LongTensor. Preserve the slot dtype for the next layer.
+                ssm_states.index_copy_(0, cache_indices.long(), last_recurrent_state)
             if h is not None:
                 self._track_mamba_state_extend(
                     forward_batch, h, ssm_states, forward_metadata

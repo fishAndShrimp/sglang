@@ -422,10 +422,15 @@ class TestForwardExtend(CustomTestCase):
         backend.forward_metadata.track_conv_indices = torch.tensor(
             [[0, 1, 2, 3], [0, 1, 2, 3]]
         )
-        backend.forward_metadata.conv_states_mask_indices = torch.tensor([0, 1])
+        metadata = backend.forward_metadata
+        metadata.conv_states_mask_indices = torch.tensor([2, 1], dtype=torch.int32)
+        metadata.mamba_cache_indices = torch.tensor([3, 0], dtype=torch.int32)
+        state = backend.state_layer_cache.return_value
+        rows = torch.arange(6 * 24, dtype=torch.float32).reshape(6, 24)
+        final = torch.arange(2 * 2 * 4 * 4, dtype=torch.float32).reshape(2, 2, 4, 4)
         backend.chunk_gdn.return_value = (
             torch.zeros(6, 2, 4),
-            torch.zeros(2, 2, 4, 4),
+            final,
             torch.zeros(2, 2, 4, 4),
         )
         with (
@@ -441,11 +446,17 @@ class TestForwardExtend(CustomTestCase):
             backend.forward_extend(
                 _make_layer(),
                 forward_batch,
-                torch.zeros(6, 24),
+                rows,
                 torch.zeros(6),
                 torch.zeros(6),
             )
         backend._track_mamba_state_extend.assert_called_once()
+        torch.testing.assert_close(state.temporal[[3, 0]], final)
+        torch.testing.assert_close(state.temporal[[1, 2]], torch.zeros_like(final))
+        torch.testing.assert_close(state.conv[0][2], rows[:4])
+        torch.testing.assert_close(state.conv[0][1], rows[:4])
+        self.assertEqual(metadata.mamba_cache_indices.dtype, torch.int32)
+        self.assertEqual(metadata.conv_states_mask_indices.dtype, torch.int32)
 
     def test_target_verify_without_padding(self):
         backend, forward_batch = self._backend(ForwardMode.TARGET_VERIFY)
