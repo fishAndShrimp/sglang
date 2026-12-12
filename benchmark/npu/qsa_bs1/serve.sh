@@ -33,6 +33,13 @@ assert c["indexer_n_heads"] == 4, "This example expects four index heads"
 assert c["indexer_budget"] // c["indexer_compress_ratio"] == 512
 print("QSA_CONFIG_ON", {k: c[k] for k in ("indexer_n_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio")})
 PY
+# For a top-one chain, target verification includes one bonus position.
+width="${VERIFY_WIDTH:-4}"
+if [[ ! "$width" =~ ^[2-8]$ ]]; then
+    echo "VERIFY_WIDTH must be between 2 and 8" >&2
+    exit 2
+fi
+
 cmd=(python -m sglang.launch_server
   --model-path "$MODEL_PATH"
   --served-model-name "${SERVED_MODEL_NAME:-qsa}"
@@ -50,7 +57,8 @@ cmd=(python -m sglang.launch_server
   --enable-prefill-delayer --prefill-delayer-max-delay-passes 4
   --enable-multimodal --mm-attention-backend ascend_attn --no-mm-enable-dp-encoder
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder
-  --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
+  --speculative-algorithm NEXTN --speculative-eagle-topk 1
+  --speculative-num-steps "$((width - 1))" --speculative-num-draft-tokens "$width"
   --moe-a2a-backend ascend_ops --speculative-moe-a2a-backend ascend_ops
   --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}'
   --model-loader-extra-config '{"enable_multithread_load":false}'
