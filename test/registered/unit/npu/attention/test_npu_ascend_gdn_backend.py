@@ -498,6 +498,38 @@ class TestForwardExtend(CustomTestCase):
         self.assertEqual(out.shape, (6, 2, 4))
         backend.fused_recurrent_gated_delta_rule_update.assert_called_once()
 
+    def test_target_verify_uses_precomputed_decay(self):
+        backend, batch = self._backend(
+            ForwardMode.TARGET_VERIFY, global_num_token_non_padded_cpu=4
+        )
+        layer = _make_layer()
+        projections = (torch.zeros(6, 32), torch.zeros(6, 4))
+        z = torch.randn(6, 2, 4)
+        b, decay = torch.rand(6, 2), torch.randn(6, 2)
+        recurrence = MagicMock(return_value=torch.ones(4, 2, 4))
+        backend.fused_recurrent_gated_delta_rule_update = recurrence
+        with (
+            patch(
+                "sgl_kernel_npu.operators.attention.gdn.fused_qkvzba_split_gate",
+                return_value=(torch.zeros(6, 24), z, b, decay),
+                create=True,
+            ) as split,
+            patch.object(gdn_mod, "causal_conv1d", return_value=torch.zeros(4, 24)),
+            patch.object(gdn_mod, "fused_gdn_gating_without_sigmoid") as gate,
+            patch.object(MambaPool, "SpeculativeState", (SimpleNamespace,)),
+        ):
+            out, returned_z = backend.forward_extend(
+                layer, batch, projections, projections[1], projections[1]
+            )
+        split.assert_called_once_with(*projections, layer.A_log, layer.dt_bias)
+        gate.assert_not_called()
+        kwargs = recurrence.call_args.kwargs
+        torch.testing.assert_close(kwargs["beta"].reshape(4, 2), b[:4])
+        torch.testing.assert_close(kwargs["g"].reshape(4, 2), decay[:4])
+        self.assertIs(returned_z, z)
+        self.assertEqual(out.shape, (6, 2, 4))
+        self.assertEqual(out[4:].count_nonzero().item(), 0)
+
     def test_target_verify_trims_and_pads(self):
         backend, forward_batch = self._backend(
             ForwardMode.TARGET_VERIFY, global_num_token_non_padded_cpu=4

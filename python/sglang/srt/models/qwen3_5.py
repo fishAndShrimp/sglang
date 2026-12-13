@@ -1020,9 +1020,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
         )
-        use_fused_contiguous_unpack = (
-            self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
-        ) or (
+        short_npu_verify = (
             _is_npu
             # The short-row NPU kernel masks the six local value lanes.
             and self.num_k_heads == 2 * self.attn_tp_size
@@ -1034,6 +1032,26 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and projected_states_qkvz.is_contiguous()
             and projected_states_ba.is_contiguous()
         )
+        use_fused_contiguous_unpack = short_npu_verify or (
+            self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
+        )
+        # The gated split has the same (core output, Z) contract as packed
+        # decode. Other GDN backends still receive the four separate views.
+        if (
+            short_npu_verify
+            and getattr(backend, "supports_gated_split", False)
+            # Gate arithmetic uses the two BF16 projections and FP32 accumulators.
+            and projected_states_qkvz.dtype
+            == projected_states_ba.dtype
+            == torch.bfloat16
+            and all(
+                t.dtype in (torch.float32, torch.bfloat16)
+                and t.shape == (6,)
+                and t.is_contiguous()
+                for t in (self.A_log, self.dt_bias)
+            )
+        ):
+            use_fused_proj_conv = True
         if use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
             # it replaces these temporary B/A placeholders before recurrence.

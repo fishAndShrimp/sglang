@@ -38,6 +38,13 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         )
         # Captured graph arguments must outlive subsequent captures and replays.
         self._verify_graph_lengths = {}
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        # Only the arch35 operator accepts a pair of packed verify projections.
+        self.supports_gated_split = (
+            envs.SGLANG_NPU_GDN_SPLIT_GATE.get() and is_npu_arch35()
+        )
         backends = bound_linear_attn_backends()
         self.kernel_dispatcher = GDNKernelDispatcher(
             backends.decode, backends.prefill, backends.verify
@@ -202,9 +209,17 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         b: torch.Tensor,
         **kwargs,
     ):
+        is_target_verify = forward_batch.forward_mode.is_target_verify()
+        z = None
+        if is_target_verify and isinstance(mixed_qkv, tuple):
+            from sgl_kernel_npu.operators.attention.gdn import fused_qkvzba_split_gate
+
+            # Keep the row axis first through the ordinary padding trim below.
+            mixed_qkv, z, b, a = fused_qkvzba_split_gate(
+                *mixed_qkv, layer.A_log, layer.dt_bias
+            )
         assert isinstance(mixed_qkv, torch.Tensor)
         seq_len = mixed_qkv.shape[0]
-        is_target_verify = forward_batch.forward_mode.is_target_verify()
         forward_metadata = self.forward_metadata
 
         query_start_loc = forward_metadata.query_start_loc
@@ -280,7 +295,13 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             )
             conv_states[:, -(kernel_size - 1) :, :] = conv_states_for_prefill
         if is_target_verify:
-            g, beta = fused_gdn_gating_without_sigmoid(layer.A_log, a, b, layer.dt_bias)
+            if z is None:
+                g, beta = fused_gdn_gating_without_sigmoid(
+                    layer.A_log, a, b, layer.dt_bias
+                )
+            else:
+                # The split already converted A to log decay. B stays unscaled.
+                g, beta = a.unsqueeze(0), b
             beta = beta.unsqueeze(0)
             num_heads, head_k_dim = layer.num_q_heads, layer.head_q_dim
             num_value_heads, head_v_dim = layer.num_v_heads, layer.head_v_dim
@@ -350,6 +371,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     forward_batch, h, ssm_states, forward_metadata
                 )
 
+        if z is not None:
+            return core_attn_out, z
         return core_attn_out
 
     def chunk_gdn(
