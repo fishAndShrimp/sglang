@@ -899,6 +899,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.topk == 1
             and topk_index.shape[0] <= self._topk1_parents_prealloc.shape[0]
         )
+        # Each top-one row has exactly one parent, so expanding the beam and
+        # gathering from the only child would leave the hidden rows unchanged.
+        # Keep the original tree path for vocabulary remapping and draft probabilities.
+        direct_chain = (
+            _is_npu
+            and envs.SGLANG_NPU_DRAFT_SINGLE_CHAIN.get()
+            # Only the longer measured chain saved enough ranking launches.
+            and self.speculative_num_steps == 7
+            and topk1_chain_fits
+            # Preserve remapping and any path that consumes proposal scores.
+            and self.hot_token_id is None
+            and not needs_draft_probs
+            and not forward_batch.return_logprob
+        )
+
         # Materialize the chain directly only when the Triton kernel can write
         # every subsequent column. Other topk=1 paths retain the token list and
         # assemble it with one final cat instead of launching a copy per step.
@@ -965,6 +980,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             for i in range(self.speculative_num_steps):
                 if draft_tokens_topk1 is not None:
                     input_ids = topk_index.flatten()
+                elif direct_chain:
+                    input_ids = topk_index.flatten()
+                    token_list.append(topk_index)
                 else:
                     input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
                         i, topk_p, topk_index, hidden_states, scores, self.topk
@@ -1057,7 +1075,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                                 shard,
                                 get_parallel().tp_group,
                             )
-                        topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+                        if not direct_chain:
+                            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                         forward_batch.positions.add_(1)
                 else:
                     probs = renorm_draft_probs(

@@ -1099,6 +1099,7 @@ class Envs:
     SGLANG_NPU_DRAFT_SHARD_TOP1 = EnvBool(False)
     SGLANG_NPU_GDN_SPLIT_GATE = EnvBool(False)
     SGLANG_NPU_HC_OVERLAP_INJECT = EnvBool(False)
+    SGLANG_NPU_DRAFT_SINGLE_CHAIN = EnvBool(False)
     SGLANG_NPU_QSA_GBSA_PREFILL = EnvBool(False)
     # Zero preserves automatic thread selection for large tensor digests.
     SGLANG_MM_TENSOR_HASH_THREADS = EnvInt(0)

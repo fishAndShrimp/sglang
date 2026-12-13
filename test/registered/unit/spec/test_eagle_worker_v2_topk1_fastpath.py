@@ -3,16 +3,18 @@
 For topk=1 the draft tree degenerates to a chain, so `draft_forward` skips the
 cat/topk/sort/gather of the slow path and returns pre-allocated constants. These
 tests check that the pre-allocated `parent_list` / `top_scores_index` match the
-slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
+slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4, 7}.
 """
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
@@ -86,7 +88,7 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
 
     def test_fast_path_matches_slow_path(self):
         bs = 3
-        for num_steps in (1, 2, 3, 4):
+        for num_steps in (1, 2, 3, 4, 7):
             with self.subTest(num_steps=num_steps):
                 num_draft_tokens = num_steps + 1
                 worker = _make_worker(num_steps, num_draft_tokens)
@@ -105,6 +107,83 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
                 self.assertEqual(fast_parent.tolist(), ref_parent.long().tolist())
                 self.assertEqual(fast_index.tolist(), ref_index.long().tolist())
                 self.assertEqual(fast_tokens.tolist(), ref_tokens.tolist())
+
+    def test_single_child_chain_keeps_hidden_rows_and_token_order(self):
+        worker = _make_worker(7, 8)
+        worker._rebuild_topk1_chain_buffers()
+        worker.hot_token_id = None
+        worker.index_share_for_mtp_iteration = False
+        worker.seed_dsa_topk_from_draft_extend = False
+        worker.draft_attn_backend = SimpleNamespace(attn_backends=[None] * 6)
+        seed = torch.tensor([[1], [11]], device=DEVICE)
+        hidden = torch.arange(6, device=DEVICE).reshape(2, 3).float()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            out_cache_loc=torch.arange(14, device=DEVICE),
+            positions=torch.zeros(2, dtype=torch.long, device=DEVICE),
+            spec_info=SimpleNamespace(
+                topk_p=torch.ones_like(seed, dtype=torch.float32),
+                topk_index=seed,
+                hidden_states=hidden,
+            ),
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+            draft_step_fold=None,
+            return_logprob=False,
+        )
+
+        def forward(batch):
+            step = batch.positions[:, None]
+            torch.testing.assert_close(batch.input_ids, (seed + step).flatten())
+            torch.testing.assert_close(batch.spec_info.hidden_states, hidden + step)
+            logits = torch.zeros((2, 20), device=DEVICE)
+            logits.scatter_(1, seed + step + 1, 1.0)
+            return SimpleNamespace(
+                logits_output=SimpleNamespace(
+                    next_token_logits=logits,
+                    hidden_states=batch.spec_info.hidden_states + 1,
+                )
+            )
+
+        worker.draft_runner = SimpleNamespace(
+            canary_manager=None,
+            model_config=SimpleNamespace(model_is_mrope=False),
+            forward=forward,
+        )
+        with (
+            patch.multiple(
+                eagle_worker_v2, _is_npu=True, _is_cuda=False, _is_hip=False
+            ),
+            eagle_worker_v2.envs.SGLANG_NPU_DRAFT_SINGLE_CHAIN.override(True),
+            eagle_worker_v2.envs.SGLANG_NPU_DRAFT_SHARD_TOP1.override(False),
+            patch.object(
+                eagle_worker_v2, "select_top_k_tokens", side_effect=AssertionError
+            ),
+        ):
+            parents, index, tokens, probs = worker.draft_forward(batch, greedy=True)
+        self.assertIsNone(probs)
+        torch.testing.assert_close(tokens, seed + torch.arange(7, device=DEVICE))
+        torch.testing.assert_close(parents, worker._topk1_parents_prealloc[:2])
+        torch.testing.assert_close(index, worker._topk1_score_indices_prealloc[:2])
+        self.assertEqual(batch.positions.tolist(), [6, 6])
+
+        # Score consumers must still take the original tree path.
+        batch.out_cache_loc = torch.arange(14, device=DEVICE)
+        batch.return_logprob = True
+        with (
+            patch.multiple(
+                eagle_worker_v2, _is_npu=True, _is_cuda=False, _is_hip=False
+            ),
+            eagle_worker_v2.envs.SGLANG_NPU_DRAFT_SINGLE_CHAIN.override(True),
+            patch.object(
+                eagle_worker_v2,
+                "select_top_k_tokens",
+                side_effect=RuntimeError("tree path"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "tree path"),
+        ):
+            worker.draft_forward(batch, greedy=True)
 
     def test_idle_verify_input_keeps_required_layout_tensors(self):
         verify_input = EagleVerifyInput.create_idle_input(
