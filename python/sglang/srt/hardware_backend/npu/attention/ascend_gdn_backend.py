@@ -102,17 +102,20 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         if forward_batch.forward_mode.is_draft_extend_v2():
             return
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
-        self.prepare_gdn_inputs(
-            forward_batch.batch_size,
-            forward_batch.forward_mode,
-            forward_batch.spec_info,
-        )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = True
+        # Verify graphs use their captured state-index view and the persistent
+        # lengths below. Only eager forward needs a fresh arange and two fills.
         if forward_batch.forward_mode.is_target_verify():
             indices = self.forward_metadata.mamba_cache_indices
             self._graph_lengths(
                 indices, indices.shape[0], forward_batch.spec_info.draft_token_num
+            )
+        else:
+            self.prepare_gdn_inputs(
+                forward_batch.batch_size,
+                forward_batch.forward_mode,
+                forward_batch.spec_info,
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

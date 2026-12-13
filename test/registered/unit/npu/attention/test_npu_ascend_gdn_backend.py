@@ -315,8 +315,22 @@ class TestInitForwardMetadata(CustomTestCase):
             backend.init_forward_metadata_out_graph(
                 self._forward_batch(ForwardMode.DECODE), in_capture=True
             )
-        self.assertTrue(backend.graph_mode)
-        backend.prepare_gdn_inputs.assert_called_once()
+            self.assertTrue(backend.graph_mode)
+            backend.prepare_gdn_inputs.assert_called_once()
+            backend.prepare_gdn_inputs.reset_mock()
+
+            # Verify reuses the captured constants without building eager inputs.
+            batch = self._forward_batch(ForwardMode.TARGET_VERIFY)
+            batch.spec_info = SimpleNamespace(draft_token_num=4)
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+            indices = backend.forward_metadata.mamba_cache_indices
+            captured = backend._graph_lengths(indices, 2, 4)
+            backend.init_forward_metadata_out_graph(batch)
+            replay = backend._graph_lengths(
+                backend.forward_metadata.mamba_cache_indices, 2, 4
+            )
+            self.assertIs(replay, captured)
+            backend.prepare_gdn_inputs.assert_not_called()
 
     def test_out_graph_draft_extend_v2_returns_early(self):
         backend = _make_backend()
