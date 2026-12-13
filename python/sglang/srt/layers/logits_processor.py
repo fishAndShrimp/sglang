@@ -749,6 +749,11 @@ class LogitsProcessor(nn.Module):
         aux_hidden_states: Optional[AuxHiddenStates] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
     ) -> LogitsProcessorOutput:
+        shard_draft = (
+            _is_npu
+            and isinstance(logits_metadata, ForwardBatch)
+            and logits_metadata.npu_draft_top_one
+        )
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
         token_indices_to_pool = None
@@ -846,6 +851,17 @@ class LogitsProcessor(nn.Module):
 
         if not logits_metadata.extend_return_logprob:
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
+            if (
+                # A draft worker will reduce the local maxima across ranks.
+                shard_draft
+                and logits_metadata.forward_mode.is_decode()
+                # The local argmax consumes every LM-head row.
+                and sample_indices is None
+                and 0 < pruned_states.shape[0] <= 16
+            ):
+                from sglang.srt.hardware_backend.npu.draft_argmax import eligible_shard
+
+                vocab_shard = eligible_shard(self, lm_head, get_parallel().tp_group)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
                     next_token_logits=self._get_shard_logits(

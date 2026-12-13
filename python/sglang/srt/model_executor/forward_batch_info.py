@@ -746,6 +746,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # spec.BuiltMegakernel's draft_step_fold for this EAGLE draft round
     draft_step_fold: Optional[Any] = None
+    # Only a draft step consuming the maximum can opt into sharded logits.
+    npu_draft_top_one: bool = False
 
     # Encoder-decoder cross-attention mask
     cross_attention_custom_mask: Optional[torch.Tensor] = None
