@@ -2868,6 +2868,13 @@ class QwenSparseMultiStepDraftBackend:
 
             bs = forward_batch.batch_size
             cached = self._draft_graph_metadata_args.get(bs)
+            # Rebuild the launch arguments as well as the graph if a runner
+            # replaces its request table. In-place table updates need neither.
+            if (
+                cached is not None
+                and cached[2] is not self.attn_backends[0].req_to_token
+            ):
+                cached = None
             if cached is None:
                 metadata = tuple(
                     backend._cuda_graph_metadata[(ForwardMode.DECODE, bs)]
@@ -2889,24 +2896,42 @@ class QwenSparseMultiStepDraftBackend:
                         first.req_to_token,
                         metadata[0].indexer_metadata.token_to_kv_pool,
                     )
-                    cached = (metadata, args)
+                    cached = (metadata, args, first.req_to_token)
                     self._draft_graph_metadata_args[bs] = cached
             if cached is not None:
-                metadata, args = cached
-                launch_draft_graph_metadata(
-                    args,
-                    forward_batch.seq_lens,
-                    forward_batch.req_pool_indices,
-                    bs,
-                    num_padding,
-                )
+                metadata, args, table = cached
                 for backend, m in zip(self.attn_backends, metadata):
                     backend.forward_metadata = m
+
+                def refresh(lengths, requests):
+                    launch_draft_graph_metadata(
+                        args, lengths, requests, bs, num_padding
+                    )
                     if _is_npu:
-                        m.npu_attention.per_query_gbsa_metadata.refresh_graph(
-                            m.indexer_metadata.sequence_lengths
-                        )
-                        m.indexer_metadata.npu_qsa.refresh_graph(m.indexer_metadata)
+                        for m in metadata:
+                            m.npu_attention.per_query_gbsa_metadata.refresh_graph(
+                                m.indexer_metadata.sequence_lengths
+                            )
+                            m.indexer_metadata.npu_qsa.refresh_graph(m.indexer_metadata)
+
+                selection = metadata[0].indexer_metadata.npu_qsa if _is_npu else None
+                if (
+                    # Cached metadata fixes the steps, destinations and batch size.
+                    selection is not None
+                    and selection.draft_graph is not None
+                    # A single request has constant padding within the bucket.
+                    and isinstance(num_padding, int)
+                    and bs - num_padding == 1
+                    and not torch.npu.is_current_stream_capturing()
+                ):
+                    selection.draft_graph.run(
+                        forward_batch.seq_lens,
+                        forward_batch.req_pool_indices,
+                        table,
+                        refresh,
+                    )
+                else:
+                    refresh(forward_batch.seq_lens, forward_batch.req_pool_indices)
                 return
         for step, backend in enumerate(self.attn_backends):
             metadata = (

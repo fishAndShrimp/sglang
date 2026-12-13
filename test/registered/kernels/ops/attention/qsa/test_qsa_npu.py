@@ -334,6 +334,87 @@ def test_qsa_verify_plan_replay(batch_size, width, runtime_context, monkeypatch)
     assert selection.verify_graph.graph is not None
 
 
+@pytest.mark.parametrize("steps", [3, 7])
+def test_qsa_draft_plan_replay(steps, runtime_context, monkeypatch):
+    from sglang.srt.environ import envs
+    from sglang.srt.hardware_backend.npu.attention import qsa
+    from sglang.srt.layers.attention.qsa import graph_metadata
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
+
+    if not qsa.is_npu_arch35():
+        pytest.skip("Draft metadata replay requires arch35")
+    bs = 8
+    width = steps + 1
+    table = torch.arange(3 * 4096, dtype=torch.int32, device="npu").view(3, 4096)
+    pool = SimpleNamespace(
+        qsa_compress_ratio=4,
+        qsa_ring_size=qsa_pending_ring_size(4, width),
+        qsa_block_topk=512,
+        qsa_index_kv_heads=1,
+        qsa_index_head_dim=128,
+        page_size=128,
+        qsa_compressed_page_size=32,
+    )
+    monkeypatch.setattr(
+        graph_metadata,
+        "supports_graph_metadata_kernels",
+        lambda actual, device: actual is pool and device.type == "npu",
+    )
+    monkeypatch.setattr(backend_module, "_QSA_BATCH_DRAFT", True)
+    monkeypatch.setattr(envs.SGLANG_NPU_QSA_DRAFT_METADATA_GRAPH, "get", lambda: True)
+    config = SimpleNamespace(
+        get_num_attention_heads=lambda _: 3, get_num_kv_heads=lambda _: 1, head_dim=256
+    )
+    draft = backend_module.QwenSparseMultiStepDraftBackend(None, 1, steps)
+    for sub in draft.attn_backends:
+        sub.runner = SimpleNamespace(model_config=config, is_draft_worker=True)
+        sub.qsa_profile = QSAProfile(4, 1, 128, 2048, 4)
+        sub.use_npu_qsa_block_path = True
+        sub.device, sub.token_to_kv_pool = torch.device("npu"), pool
+        sub.req_to_token = table
+        sub.req_to_token_pool = SimpleNamespace(row_width=4096)
+    draft.set_mtp_shared_sparse_indices(object())
+    draft.init_cuda_graph_state(bs, bs)
+    fb = SimpleNamespace(
+        batch_size=bs,
+        seq_lens=table.new_ones(bs),
+        seq_lens_cpu=None,
+        req_pool_indices=table.new_zeros(bs),
+        num_padding=bs - 1,
+        spec_info=None,
+    )
+    draft.init_forward_metadata_out_graph(fb, in_capture=True)
+    for i, prefix in enumerate([1024, 1025, 1026, 127, 255, 2049, 11, 128, 2500, 256]):
+        # Replace the page table once and change its contents on every replay.
+        if i == 5:
+            table = table.clone()
+            for sub in draft.attn_backends:
+                sub.req_to_token = table
+        table.copy_(table.roll(128, dims=1))
+        request = 1 + i % 2
+        fb.seq_lens = table.new_tensor([prefix] + [0] * (bs - 1))
+        fb.req_pool_indices = table.new_tensor([request] + [0] * (bs - 1))
+        draft.init_forward_metadata_out_graph(fb)
+        for offset, sub in enumerate(draft.attn_backends, start=1):
+            meta = sub.forward_metadata
+            lengths = [prefix + offset] + [1] * (bs - 1)
+            assert meta.sequence_lengths.tolist() == lengths
+            plan = meta.npu_attention.per_query_gbsa_metadata
+            assert plan.counts[0].tolist() == [min(n // 4, 512) for n in lengths]
+            page_count = (lengths[0] + 127) // 128
+            torch.testing.assert_close(
+                plan.pages[0, :page_count],
+                table[request, : lengths[0] : 128] // 128,
+                rtol=0,
+                atol=0,
+            )
+        graph = draft.attn_backends[
+            0
+        ].forward_metadata.indexer_metadata.npu_qsa.draft_graph
+        if i in (4, 9):
+            assert graph.graph is not None
+
+
 def test_qsa_verify_ring_preserves_previous_key():
     from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
     from sglang.srt.layers.attention.qsa.metadata import build_group_ring_slots

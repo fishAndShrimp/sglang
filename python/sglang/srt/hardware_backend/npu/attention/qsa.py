@@ -512,6 +512,16 @@ def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
     # can stage lengths from the host and cannot be captured this way.
     if selection.fused_full_refresh and envs.SGLANG_NPU_QSA_VERIFY_METADATA_GRAPH.get():
         selection.verify_graph = _QSAMetadataGraph()
+    if (
+        # Only the per-step paged draft path shares selection across layers.
+        indexer_metadata.is_cuda_graph
+        and mode.is_decode()
+        and backend._mtp_shared_sparse_indices is not None
+        # The metadata kernels were validated on this backend.
+        and envs.SGLANG_NPU_QSA_DRAFT_METADATA_GRAPH.get()
+        and is_npu_arch35()
+    ):
+        selection.draft_graph = _QSAMetadataGraph()
     return selection, attention_plan
 
 
@@ -577,6 +587,7 @@ class NPUQSAIndexerMetadata:
         )
         self.fused_full_refresh = False
         self.verify_graph = None
+        self.draft_graph = None
         self.indexer = None
         self.short_blocks = None
         self.width = 1
