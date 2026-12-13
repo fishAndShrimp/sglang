@@ -1312,16 +1312,35 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata = self._cuda_graph_metadata[(forward_mode, bs)]
         # Compressed addressing is arithmetic over req_to_token; pure reads below.
         if self._can_replay_with_gpu_kernels(metadata, seq_lens):
-            self._replay_cuda_graph_metadata_gpu(
-                metadata,
-                bs=bs,
-                req_pool_indices=req_pool_indices,
-                seq_lens=seq_lens,
-                forward_mode=forward_mode,
-                spec_info=spec_info,
-                seq_lens_cpu=seq_lens_cpu,
-                num_padding=num_padding,
-            )
+
+            def refresh(lengths, requests):
+                self._replay_cuda_graph_metadata_gpu(
+                    metadata,
+                    bs=bs,
+                    req_pool_indices=requests,
+                    seq_lens=lengths,
+                    forward_mode=forward_mode,
+                    spec_info=spec_info,
+                    seq_lens_cpu=seq_lens_cpu,
+                    num_padding=num_padding,
+                )
+
+            selection = metadata.indexer_metadata.npu_qsa if _is_npu else None
+            if (
+                # Each captured verify bundle fixes the batch size and width.
+                selection is not None
+                and selection.verify_graph is not None
+                and selection.width == spec_info.draft_token_num
+                # One live request may occupy a padded TP bucket.
+                and isinstance(num_padding, int)
+                and bs - num_padding == 1
+                and not torch.npu.is_current_stream_capturing()
+            ):
+                selection.verify_graph.run(
+                    seq_lens, req_pool_indices, self.req_to_token, refresh
+                )
+            else:
+                refresh(seq_lens, req_pool_indices)
             self.forward_metadata = metadata
             return
         if seq_lens_cpu is None:

@@ -508,7 +508,57 @@ def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
         and profile.block_topk == 512
         and is_npu_arch35()
     )
+    # Only the fused verify path uses device lengths throughout. Extend
+    # can stage lengths from the host and cannot be captured this way.
+    if selection.fused_full_refresh and envs.SGLANG_NPU_QSA_VERIFY_METADATA_GRAPH.get():
+        selection.verify_graph = _QSAMetadataGraph()
     return selection, attention_plan
+
+
+class _QSAMetadataGraph:
+    """Capture device-only metadata updates for one set of graph outputs.
+
+    The caller still installs the Python metadata objects on every step.
+    Lengths and request IDs can be views into different runner buffers, so
+    stage them at stable addresses. Page table contents remain live.
+    """
+
+    def __init__(self):
+        self.signature = None
+        self.table = None
+        self.graph = None
+        self.warmups = 0
+
+    def run(self, lengths, requests, table, update):
+        signature = (
+            lengths.shape,
+            lengths.dtype,
+            lengths.device,
+            requests.shape,
+            requests.dtype,
+            requests.device,
+        )
+        # A replaced table invalidates the graph even if the batch shape matches.
+        if self.signature != signature or self.table is not table:
+            self.signature = signature
+            self.table = table
+            self.graph = None
+            self.warmups = 0
+            self.lengths = torch.empty_like(lengths)
+            self.requests = torch.empty_like(requests)
+
+        self.lengths.copy_(lengths)
+        self.requests.copy_(requests)
+        if self.warmups < 3:
+            update(self.lengths, self.requests)
+            self.warmups += 1
+            return
+        if self.graph is None:
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, capture_error_mode="thread_local"):
+                update(self.lengths, self.requests)
+            self.graph = graph
+        self.graph.replay()
 
 
 class NPUQSAIndexerMetadata:
@@ -526,6 +576,7 @@ class NPUQSAIndexerMetadata:
             )
         )
         self.fused_full_refresh = False
+        self.verify_graph = None
         self.indexer = None
         self.short_blocks = None
         self.width = 1

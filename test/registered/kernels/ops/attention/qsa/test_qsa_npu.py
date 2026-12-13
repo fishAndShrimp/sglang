@@ -232,6 +232,108 @@ def test_qsa_draft_pairs_match_individual_steps(depth):
                 torch.testing.assert_close(tensor, expected_tensor)
 
 
+@pytest.mark.parametrize("batch_size,width", [(2, 4), (1, 8)])
+def test_qsa_verify_plan_replay(batch_size, width, runtime_context, monkeypatch):
+    from sglang.srt.environ import envs
+    from sglang.srt.hardware_backend.npu.attention import qsa
+    from sglang.srt.layers.attention.qsa import graph_metadata
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
+
+    if not qsa.is_npu_arch35():
+        pytest.skip("Fused metadata updates require arch35")
+    torch.manual_seed(34)
+    rows = batch_size * width
+    # A physical page holds 128 tokens or 32 compressed index keys.
+    capacity = 4096
+    table = torch.arange(3 * capacity, device="npu", dtype=torch.int32).view(
+        3, capacity
+    )
+    cache = _index_keys(3 * capacity // 4)
+    pool = SimpleNamespace(
+        qsa_compress_ratio=4,
+        qsa_ring_size=qsa_pending_ring_size(4, width),
+        qsa_block_topk=512,
+        qsa_index_kv_heads=1,
+        qsa_index_head_dim=128,
+        page_size=128,
+        qsa_compressed_page_size=32,
+        get_qsa_compressed_k_buffer=lambda _: cache,
+    )
+    # The fixture provides the graph layout without allocating the full KV pool.
+    monkeypatch.setattr(
+        graph_metadata,
+        "supports_graph_metadata_kernels",
+        lambda actual, device: actual is pool and device.type == "npu",
+    )
+    monkeypatch.setattr(qsa, "_QSA_FULL_REFRESH_FUSED", True)
+    monkeypatch.setattr(envs.SGLANG_NPU_QSA_VERIFY_METADATA_GRAPH, "get", lambda: True)
+    config = SimpleNamespace(
+        get_num_attention_heads=lambda _: 3, get_num_kv_heads=lambda _: 1, head_dim=256
+    )
+    backend = QwenSparseAttnBackend()
+    backend.runner = SimpleNamespace(model_config=config, is_draft_worker=False)
+    backend.qsa_profile = QSAProfile(4, 1, 128, 2048, 4)
+    backend.use_npu_qsa_block_path = True
+    backend.device, backend.token_to_kv_pool = torch.device("npu"), pool
+    backend.req_to_token = table
+    backend.req_to_token_pool = SimpleNamespace(row_width=capacity)
+    backend.init_cuda_graph_state(batch_size, rows)
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        batch_size=batch_size,
+        input_ids=table[0, :rows].long(),
+        seq_lens=table.new_ones(batch_size),
+        seq_lens_cpu=None,
+        req_pool_indices=table.new_zeros(batch_size),
+        spec_info=SimpleNamespace(topk=1, draft_token_num=width),
+        num_padding=batch_size - 1,
+    )
+    backend.init_forward_metadata_out_graph(batch, in_capture=True)
+    meta = backend.forward_metadata
+    selection = meta.indexer_metadata.npu_qsa
+    paged = meta.npu_attention.per_query_gbsa_metadata
+    keys = torch.randn(
+        3 * capacity // 128, 128, 1, 256, device="npu", dtype=torch.bfloat16
+    )
+    values = torch.randn_like(keys)
+    query = torch.randn(rows, 3, 256, device="npu", dtype=keys.dtype)
+    index_q = torch.ones(rows, 4, 128, device="npu", dtype=keys.dtype)
+    k = keys.flatten(0, 2).cpu().float()
+    v = values.flatten(0, 2).cpu().float()
+    # Cross both compression and page boundaries, then switch between
+    # short and sparse histories after capture. Replace the input storage.
+    for step, prefix in enumerate([30, 127, 126, 2048, 7, 2405, 255]):
+        request = 1 + step % 2
+        batch.req_pool_indices = table.new_tensor([request] + [0] * (batch_size - 1))
+        batch.seq_lens = table.new_tensor([prefix] + [0] * (batch_size - 1))
+        table.copy_(table.roll(128, dims=1))
+        backend.init_forward_metadata_out_graph(batch)
+        assert backend.forward_metadata is meta
+        blocks = selection.select(index_q, pool, 0)
+        result = paged.attend(query, keys, values, blocks, 1 / 16)
+        lengths = [prefix + i + 1 for i in range(width)] + [1] * (rows - width)
+        assert meta.sequence_lengths.tolist() == lengths
+        assert paged.counts[0].tolist() == [min(n // 4, 512) for n in lengths]
+        # Compute attention using the current page mapping and selected keys.
+        # The final incomplete block is visible even when top-k is full.
+        mapping = table[request].cpu().long()
+        for i in range(width):
+            length = lengths[i]
+            valid = blocks[i].cpu().long()
+            valid = valid[valid >= 0]
+            assert len(valid.unique()) == min(length // 4, 512)
+            assert torch.all(valid < length // 4)
+            ids = (valid[:, None] * 4 + torch.arange(4)).flatten()
+            ids = torch.cat((ids, torch.arange(length // 4 * 4, length)))
+            slots = mapping[ids]
+            scores = query[i].cpu().float() @ k[slots].T / 16
+            expected = scores.softmax(-1) @ v[slots]
+            torch.testing.assert_close(
+                result[i].cpu().float(), expected, atol=0.02, rtol=0.02
+            )
+    assert selection.verify_graph.graph is not None
+
+
 def test_qsa_verify_ring_preserves_previous_key():
     from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
     from sglang.srt.layers.attention.qsa.metadata import build_group_ring_slots
