@@ -335,7 +335,8 @@ def test_qsa_verify_plan_replay(batch_size, width, runtime_context, monkeypatch)
 
 
 @pytest.mark.parametrize("steps", [3, 7])
-def test_qsa_draft_plan_replay(steps, runtime_context, monkeypatch):
+@pytest.mark.parametrize("overlap", [False, True])
+def test_qsa_draft_plan_replay(steps, overlap, runtime_context, monkeypatch):
     from sglang.srt.environ import envs
     from sglang.srt.hardware_backend.npu.attention import qsa
     from sglang.srt.layers.attention.qsa import graph_metadata
@@ -362,6 +363,9 @@ def test_qsa_draft_plan_replay(steps, runtime_context, monkeypatch):
     )
     monkeypatch.setattr(backend_module, "_QSA_BATCH_DRAFT", True)
     monkeypatch.setattr(envs.SGLANG_NPU_QSA_DRAFT_METADATA_GRAPH, "get", lambda: True)
+    monkeypatch.setattr(
+        envs.SGLANG_NPU_QSA_OVERLAP_DRAFT_SCHEDULES, "get", lambda: overlap
+    )
     config = SimpleNamespace(
         get_num_attention_heads=lambda _: 3, get_num_kv_heads=lambda _: 1, head_dim=256
     )
@@ -413,6 +417,7 @@ def test_qsa_draft_plan_replay(steps, runtime_context, monkeypatch):
         ].forward_metadata.indexer_metadata.npu_qsa.draft_graph
         if i in (4, 9):
             assert graph.graph is not None
+            assert (graph.draft_side_stream is not None) == (overlap and steps == 7)
 
 
 def test_qsa_verify_ring_preserves_previous_key():

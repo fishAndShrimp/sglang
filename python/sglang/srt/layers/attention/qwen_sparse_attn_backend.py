@@ -2903,16 +2903,18 @@ class QwenSparseMultiStepDraftBackend:
                 for backend, m in zip(self.attn_backends, metadata):
                     backend.forward_metadata = m
 
+                side_stream = None
+
                 def refresh(lengths, requests):
                     launch_draft_graph_metadata(
                         args, lengths, requests, bs, num_padding
                     )
                     if _is_npu:
-                        for m in metadata:
-                            m.npu_attention.per_query_gbsa_metadata.refresh_graph(
-                                m.indexer_metadata.sequence_lengths
-                            )
-                            m.indexer_metadata.npu_qsa.refresh_graph(m.indexer_metadata)
+                        from sglang.srt.hardware_backend.npu.attention.qsa import (
+                            refresh_draft_schedules,
+                        )
+
+                        refresh_draft_schedules(metadata, side_stream)
 
                 selection = metadata[0].indexer_metadata.npu_qsa if _is_npu else None
                 if (
@@ -2924,6 +2926,16 @@ class QwenSparseMultiStepDraftBackend:
                     and bs - num_padding == 1
                     and not torch.npu.is_current_stream_capturing()
                 ):
+                    if (
+                        # Only the six-update TP8 graph showed a consistent gain.
+                        len(metadata) == 6
+                        and envs.SGLANG_NPU_QSA_OVERLAP_DRAFT_SCHEDULES.get()
+                    ):
+                        # Allocate before capture and retain until the graph is released.
+                        plan = selection.draft_graph
+                        if plan.draft_side_stream is None:
+                            plan.draft_side_stream = torch.npu.Stream()
+                        side_stream = plan.draft_side_stream
                     selection.draft_graph.run(
                         forward_batch.seq_lens,
                         forward_batch.req_pool_indices,

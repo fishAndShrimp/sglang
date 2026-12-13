@@ -525,6 +525,32 @@ def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
     return selection, attention_plan
 
 
+def _refresh_draft_schedule(metadata):
+    metadata.npu_attention.per_query_gbsa_metadata.refresh_graph(
+        metadata.indexer_metadata.sequence_lengths
+    )
+    metadata.indexer_metadata.npu_qsa.refresh_graph(metadata.indexer_metadata)
+
+
+def refresh_draft_schedules(metadata, side_stream):
+    """Rebuild per-step schedules after the paired page-table update."""
+    if side_stream is None:
+        for m in metadata:
+            _refresh_draft_schedule(m)
+        return
+
+    # Each decode step builds a distinct GBSAMetadata. The steps share
+    # sparse IDs read from draft extend, never the writable schedules.
+    current = torch.npu.current_stream()
+    side_stream.wait_stream(current)
+    with torch.npu.stream(side_stream):
+        for m in metadata[1::2]:
+            _refresh_draft_schedule(m)
+    for m in metadata[::2]:
+        _refresh_draft_schedule(m)
+    current.wait_stream(side_stream)
+
+
 class _QSAMetadataGraph:
     """Capture device-only metadata updates for one set of graph outputs.
 
@@ -536,6 +562,7 @@ class _QSAMetadataGraph:
     def __init__(self):
         self.signature = None
         self.table = None
+        self.draft_side_stream = None
         self.graph = None
         self.warmups = 0
 
