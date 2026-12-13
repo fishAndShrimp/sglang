@@ -7,6 +7,8 @@ import types
 import pytest
 import torch
 
+from sglang.srt.managers.req_types import MultimodalInputs
+from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -59,6 +61,36 @@ def test_multimodal_ragged_verify_adds_each_requests_delta():
     )
     expected = torch.tensor([6, 7, 20, 39, 40, 41, 0, 0])
     assert (mrope == expected).all()
+
+
+def test_single_image_chain_reuses_device_delta(monkeypatch):
+    monkeypatch.setattr(forward_batch_info, "_is_npu", True)
+    image = MultimodalInputs(mm_items=[], mrope_position_delta=torch.tensor([[-7]]))
+    other = MultimodalInputs(mm_items=[], mrope_position_delta=torch.tensor([[3]]))
+    for request, shift in ((image, -7), (other, 3), (image, -7)):
+        for width in (1, 4, 8):
+            positions = torch.arange(19, 19 + width, dtype=torch.int32)
+            prev = request.mrope_position_delta_device_cache
+            result = _mrope_positions(positions=positions, mm_inputs=[request])
+            expected = (positions.long() + shift).repeat(3, 1)
+            torch.testing.assert_close(result, expected)
+            assert result.is_contiguous()
+            assert request.mrope_position_delta_device_cache is not None
+            if prev is not None:
+                assert request.mrope_position_delta_device_cache is prev
+            # The draft loop updates the three position axes in place.
+            result.add_(1)
+            torch.testing.assert_close(result, expected + 1)
+
+
+def test_single_image_ragged_padding_keeps_zero_delta(monkeypatch):
+    monkeypatch.setattr(forward_batch_info, "_is_npu", True)
+    image = MultimodalInputs(mm_items=[], mrope_position_delta=torch.tensor([[-3]]))
+    result = _mrope_positions(
+        positions=torch.tensor([10, 11, 0, 0]), mm_inputs=[image], verify_lens=[2]
+    )
+    torch.testing.assert_close(result, torch.tensor([7, 8, 0, 0]).repeat(3, 1))
+    assert image.mrope_position_delta_device_cache is None
 
 
 if __name__ == "__main__":

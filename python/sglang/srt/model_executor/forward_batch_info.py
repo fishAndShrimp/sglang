@@ -1610,6 +1610,19 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 seq_positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
             )
             return
+        if (
+            _is_npu
+            # Uniform single-request layouts have no ragged padding.
+            and batch_size == 1
+            and ragged_layout is None
+            # The request cache stores a single int64 delta on the device.
+            and mm_inputs[0] is not None
+            and mm_inputs[0].mrope_position_delta.dtype == torch.int64
+        ):
+            # Keep three independent rows for in-place draft position updates.
+            delta = mm_inputs[0].get_mrope_position_delta_on_device(device)
+            self.mrope_positions = (seq_positions + delta).unsqueeze(0).repeat(3, 1)
+            return
         mrope_deltas = [
             (
                 torch.zeros(1, dtype=torch.int64)
