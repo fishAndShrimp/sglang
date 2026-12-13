@@ -79,7 +79,10 @@ from sglang.srt.layers.quantization.unquant import (
     register_gfx950_unquantized_gemm_shapes,
 )
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+    get_embedding_tp_kwargs,
+)
 from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -2418,11 +2421,18 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
         if not self.pp_group.is_first_rank:
             return PPMissingLayer()
+        # Both target and draft construct this embedding. Replication needs
+        # an independent input table since the LM head remains sharded.
+        layout = (
+            get_embedding_tp_kwargs()
+            if _is_npu and not config.tie_word_embeddings
+            else {"use_attn_tp_group": is_dp_attention_enabled()}
+        )
         return VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             org_num_embeddings=config.vocab_size,
-            use_attn_tp_group=is_dp_attention_enabled(),
+            **layout,
         )
 
     def __init__(

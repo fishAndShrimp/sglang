@@ -125,6 +125,48 @@ class TestQwen3_5PipelineParallel(CustomTestCase):
             self._load_shared_expert_into_stub(num_fused_shared_experts=0), []
         )
 
+    def test_qwen4_untied_input_embedding_layout(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers import vocab_parallel_embedding
+        from sglang.srt.models import qwen4_exp
+
+        # The target and MTP draft share this builder and the loaded parameter.
+        # With a tied head or a different backend retain the original layout.
+        stage = SimpleNamespace(is_first_rank=True)
+        model = SimpleNamespace(pp_group=stage)
+        for npu, tied, replicate, sharded in [
+            (True, False, True, False),
+            (True, False, False, True),
+            (True, True, True, True),
+            (False, False, True, True),
+        ]:
+            config = SimpleNamespace(
+                vocab_size=256, hidden_size=16, tie_word_embeddings=tied
+            )
+            with (
+                self.subTest(npu=npu, tied=tied, replicate=replicate),
+                envs.SGLANG_ENABLE_EMBED_REPLICATION.override(replicate),
+                patch.object(qwen4_exp, "_is_npu", npu),
+                patch.object(qwen4_exp, "is_dp_attention_enabled", return_value=True),
+                patch.object(
+                    vocab_parallel_embedding,
+                    "is_dp_attention_enabled",
+                    return_value=True,
+                ),
+                patch.object(qwen4_exp, "VocabParallelEmbedding") as build,
+            ):
+                qwen4_exp.Qwen4ExpModel._build_embed_tokens(model, config)
+                kwargs = build.call_args.kwargs
+                self.assertEqual(kwargs.get("enable_tp", True), sharded)
+                self.assertEqual(kwargs.get("use_attn_tp_group", False), sharded)
+                self.assertEqual(kwargs["org_num_embeddings"], config.vocab_size)
+
+        stage.is_first_rank = False
+        self.assertIsInstance(
+            qwen4_exp.Qwen4ExpModel._build_embed_tokens(model, config),
+            qwen4_exp.PPMissingLayer,
+        )
+
     def test_mtp_loads_vl_target_embedding_for_last_pp_stage(self):
         model = self._make_mtp_weight_loader_stub()
         expected = torch.arange(12, dtype=torch.float32).reshape(4, 3)
