@@ -1094,6 +1094,7 @@ class Envs:
     SGLANG_NPU_CHAIN_VERIFY_PENALTY = EnvBool(False)
     SGLANG_NPU_HC_PREFILL_NORM = EnvBool(False)
     SGLANG_NPU_HC_FP32_UP = EnvBool(False)
+    SGLANG_NPU_HC_OVERLAP_INJECT = EnvBool(False)
     SGLANG_NPU_QSA_GBSA_PREFILL = EnvBool(False)
     # Zero preserves automatic thread selection for large tensor digests.
     SGLANG_MM_TENSOR_HASH_THREADS = EnvInt(0)

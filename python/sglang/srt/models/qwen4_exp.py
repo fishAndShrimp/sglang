@@ -1827,6 +1827,16 @@ class Qwen4ExpLayerExtensionMixin:
         self._prefill_norm = None
         self._prefill_norm_active = False
         self._prefill_combine_norm = None
+        self._inject_op = None
+        self._overlap_inject = False
+        if _is_npu and envs.SGLANG_NPU_HC_OVERLAP_INJECT.get():
+            from sgl_kernel_npu.operators.hyper_conn import hc_apply_inject
+
+            from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
+
+            # Select by the registered hardware support for the HC4 kernel.
+            if is_npu_op_supported(hc_apply_inject):
+                self._inject_op = hc_apply_inject
         if _is_npu and envs.SGLANG_NPU_HC_PREFILL_NORM.get():
             # Only the opt-in path needs the additional kernel package API.
             from sgl_kernel_npu.operators.hyper_conn.hc_prefill_combine_norm import (
@@ -1912,9 +1922,17 @@ class Qwen4ExpLayerExtensionMixin:
         self._prefill_norm_active = (
             self._prefill_combine_norm is not None and mode == ForwardMode.EXTEND
         )
+        # The paired normalization path consumes its own gate representation.
+        # Restrict overlap to target verification without a prepared output norm.
+        self._overlap_inject = (
+            self._inject_op is not None
+            and mode.is_target_verify()
+            and self._hc_norms is None
+        )
         try:
             yield norms
         finally:
+            self._overlap_inject = False
             self._prefill_norm_active = False
             self._prefill_norm = None
             self._hc_norms = None
@@ -1928,6 +1946,37 @@ class Qwen4ExpLayerExtensionMixin:
         assert hidden_states.shape[-1] == self.hidden_size
         return torch.cat([hidden_states for _ in range(self.hc_count)], dim=-1)
 
+    def _mix_with_inject(self, connection, residual, prepared_norm):
+        mixed, state = connection.mix(residual, prepared_norm=prepared_norm)
+        # Under sequence parallelism, verify has one or two rows per rank.
+        # Avoid competing with the main stream for larger projections.
+        if not self._overlap_inject or not 0 < residual.shape[0] <= 2:
+            return mixed, state
+        residual, normed, partials = state
+        if partials is not None or normed.dtype != torch.bfloat16:
+            return mixed, state
+
+        from sglang.srt.hardware_backend.npu.cmo import (
+            get_share_stream,
+            shared_expert_on_independent_stream,
+        )
+
+        weight = connection.block_inject_weight.weight
+        logits = shared_expert_on_independent_stream(
+            normed, lambda x: torch.mm(x, weight.T, out_dtype=torch.float32)
+        )
+        normed.record_stream(get_share_stream())
+        # GatedResidualState slices the logits along with the residual rows.
+        return mixed, (residual, normed, logits)
+
+    def _apply_inject(self, block, residuals):
+        from sglang.srt.hardware_backend.npu.cmo import wait_share_stream
+
+        residual, _, logits = residuals
+        wait_share_stream()
+        logits.record_stream(torch.npu.current_stream())
+        return self._inject_op(block, residual, logits)
+
     def _attn_mix(self, residual: torch.Tensor):
         """The attention stage's read. A PLE layer's embedding is this layer's
         own contribution to the streams and joins them before the read."""
@@ -1938,9 +1987,13 @@ class Qwen4ExpLayerExtensionMixin:
             if self._hc_norms is not None and self.ple is None
             else None
         )
-        return self.attn_hyper_connection.mix(residual, prepared_norm=prepared_norm)
+        return self._mix_with_inject(
+            self.attn_hyper_connection, residual, prepared_norm
+        )
 
     def _attn_combine(self, hidden_states, residuals):
+        if self._overlap_inject and residuals[2] is not None:
+            return self._apply_inject(hidden_states, residuals)
         if self._prefill_norm_active and hidden_states.dtype == torch.bfloat16:
             residual, normed, _ = residuals
             gate = self.attn_hyper_connection.block_inject_weight.weight

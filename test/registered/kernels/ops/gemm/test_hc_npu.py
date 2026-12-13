@@ -92,5 +92,56 @@ def test_hc_outputs(rows, capture, use_combine):
             )
 
 
+@pytest.mark.parametrize("rows,enabled", [(1, True), (2, True), (3, True), (1, False)])
+@torch.no_grad()
+def test_verify_inject_replay(rows, enabled):
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+    from sglang.srt.models.qwen4_exp import Qwen4ExpLayerExtensionMixin
+
+    if not is_npu_arch35():
+        pytest.skip("Projection overlap requires arch35")
+
+    from sgl_kernel_npu.operators.hyper_conn import hc_apply_inject
+
+    torch.manual_seed(18)
+    connection = GatedResidual(
+        HyperConnectionConfig(
+            hidden_size=2560, hc_lowrank=320, hc_per_branch_norm=True
+        ),
+        use_combine=True,
+    ).to(device="npu", dtype=torch.bfloat16)
+    connection.hc_norm.weight.normal_(std=0.1)
+    layer = Qwen4ExpLayerExtensionMixin()
+    layer._overlap_inject = enabled
+    layer._inject_op = hc_apply_inject
+    x = torch.randn(rows, 10240, dtype=torch.bfloat16, device="npu")
+    block = torch.randn(rows, 2560, dtype=x.dtype, device=x.device)
+
+    def forward():
+        _, residuals = layer._mix_with_inject(connection, x, None)
+        # Only one and two local rows are scheduled on the side stream.
+        assert (residuals[2] is not None) == (enabled and rows <= 2)
+        if residuals[2] is None:
+            return connection.combine(block, residuals)
+        return layer._apply_inject(block, residuals)
+
+    for _ in range(3):
+        forward()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = forward()
+    for step in range(3):
+        if step:
+            x.mul_(-0.5)
+            block.add_(0.25)
+            connection.block_inject_weight.weight.neg_()
+        graph.replay()
+        torch.npu.synchronize()
+        _, state = connection.mix(x)
+        expected = connection.combine(block, state)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
