@@ -1558,9 +1558,31 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             return self.forward_prepare_native(positions, hidden_states)
 
         qkv, _ = self.qkv_proj(hidden_states)
-        if positions.ndim == 1:
-            positions = positions.expand(3, -1)
-        cos_sin = rotary_emb.cos_sin_cache[positions].to(qkv)
+        lookup_positions = positions
+        if lookup_positions.ndim == 1:
+            lookup_positions = lookup_positions.expand(3, -1)
+        cache = rotary_emb.cos_sin_cache
+        shared = getattr(rotary_emb, "_prefill_cos_sin_rows", None)
+        if (
+            not self.refreshes_rope_cos_sin
+            and shared is not None
+            and shared[0] is positions
+            and shared[1] is cache
+            and shared[2] == qkv.shape[0]
+            and shared[3] == qkv.dtype
+            and shared[4].device == qkv.device
+        ):
+            cos_sin = shared[4]
+        else:
+            cos_sin = cache[lookup_positions].to(qkv).contiguous()
+            if self.refreshes_rope_cos_sin:
+                rotary_emb._prefill_cos_sin_rows = (
+                    positions,
+                    cache,
+                    qkv.shape[0],
+                    qkv.dtype,
+                    cos_sin,
+                )
         q, k, v, gate = split_qkv_rmsnorm_mrope(
             qkv=qkv,
             q_weight=self.q_norm.gemma_weight,
