@@ -8,6 +8,8 @@ from functools import lru_cache
 from itertools import accumulate, groupby
 
 import torch
+import triton
+import triton.language as tl
 from sgl_kernel_npu.operators import attention
 from sgl_kernel_npu.operators.indexer import (
     lightning_indexer_v2,
@@ -48,6 +50,51 @@ _GBSA_MIN_KV_LENGTH = 1
 _INDEXER_MIN_BLOCK_COUNT = 1
 _PADDING_PAGE_ID = 0
 _INVALID_BLOCK_ID = -1
+_DRAFT_BLOCK_MAX_WIDTH = 4096
+
+
+@triton.jit
+def _floor_div(value, divisor: tl.constexpr):
+    return tl.where(
+        value >= 0,
+        value // divisor,
+        -((-value + divisor - 1) // divisor),
+    )
+
+
+@triton.jit
+def _draft_block_lookup_kernel(
+    indices_ptr,
+    captured_ptr,
+    req_rows_ptr,
+    positions_ptr,
+    out_ptr,
+    width,
+    compress_ratio: tl.constexpr,
+    max_new_blocks: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req_row = tl.load(req_rows_ptr + row).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    col_mask = cols < width
+    blocks = tl.load(
+        indices_ptr + req_row * width + cols,
+        mask=col_mask,
+        other=2147483647,
+    )
+    captured = tl.load(captured_ptr + req_row).to(tl.int64)
+    position = tl.load(positions_ptr + row).to(tl.int64)
+    first = _floor_div(captured, compress_ratio)
+    end = _floor_div(position + 1, compress_ratio)
+    for offset in tl.static_range(0, max_new_blocks):
+        min_val = tl.min(blocks, axis=0)
+        dst = tl.min(tl.where(blocks == min_val, cols, BLOCK), axis=0)
+        new_val = tl.where(
+            first + offset < end, first + offset, min_val
+        ).to(tl.int32)
+        blocks = tl.where(cols == dst, new_val, blocks)
+    tl.store(out_ptr + row * width + cols, blocks, mask=col_mask)
 
 
 def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
@@ -691,7 +738,35 @@ class DraftBlockIndices(QSAMTPSharedSparseIndices):
     def lookup(self, req_pool_indices, current_positions, layer_id):
         """Reuse saved blocks and add any completed by the latest draft tokens."""
         slot = self.layer_slots[int(layer_id)]
-        pool_rows = req_pool_indices.long()
+        pool_rows = req_pool_indices.to(torch.int64)
+        width = self.indices.shape[2]
+        if (
+            self.indices.device.type == "npu"
+            and width <= _DRAFT_BLOCK_MAX_WIDTH
+            and self.max_new_blocks > 0
+            and pool_rows.device == self.indices.device
+            and current_positions.device == pool_rows.device
+            and pool_rows.ndim == 1
+            and current_positions.shape == pool_rows.shape
+            and current_positions.dtype in (torch.int32, torch.int64)
+        ):
+            rows = pool_rows.shape[0]
+            out = torch.empty(
+                (rows, width), dtype=torch.int32, device=pool_rows.device
+            )
+            if rows:
+                _draft_block_lookup_kernel[(rows,)](
+                    self.indices[slot],
+                    self.captured_len[slot],
+                    pool_rows.contiguous(),
+                    current_positions.to(torch.int32).contiguous(),
+                    out,
+                    width,
+                    compress_ratio=self.compress_ratio,
+                    max_new_blocks=self.max_new_blocks,
+                    BLOCK=triton.next_power_of_2(width),
+                )
+            return out
         blocks = self.indices[slot, pool_rows]
         first = self.captured_len[slot, pool_rows] // self.compress_ratio
         # current_positions gives the zero-based logical position of each draft token.
